@@ -26,6 +26,7 @@ from .triggers import latest_cron_at_or_before, next_due
 log = logging.getLogger(__name__)
 
 MAX_IDLE_SECONDS = 30.0  # safety re-check even if nothing wakes us
+CLAIM_RETRY_SECONDS = 1.0  # back-off after a failed claim (it stays due; don't spin)
 MISSED_ROW_CAP = 100
 MAX_ATTEMPTS = 3  # per occurrence; only crash/shutdown interruptions cause another attempt
 
@@ -84,6 +85,7 @@ class Scheduler:
         self._tasks: dict[int, tuple[str, asyncio.Task[None]]] = {}
         self._loop_task: asyncio.Task[None] | None = None
         self._stopping = False
+        self._claim_failed = False
 
     # -- lifecycle -------------------------------------------------------------------------
 
@@ -134,6 +136,8 @@ class Scheduler:
             try:
                 await self.tick()
                 delay = await self._seconds_until_next_due()
+                if self._claim_failed:
+                    delay = max(delay, CLAIM_RETRY_SECONDS)
             except Exception:
                 log.exception("scheduler tick failed")
                 delay = 1.0
@@ -222,34 +226,60 @@ class Scheduler:
     # -- claim -----------------------------------------------------------------------------
 
     async def tick(self) -> list[int]:
-        """Claim every due occurrence in one transaction, then spawn. Returns spawned run ids."""
-        claimed: list[tuple[Run, ExecSpec]] = []
-        async with self._service.state_lock, self._sessions() as session:
-            now = self._clock.now()  # after the lock: waiting on it must not leave `now` stale
-            due_rows = (
+        """Claim each due schedule in its OWN transaction and spawn right after that commit.
+
+        A failure claiming one schedule is rolled back and logged; the others are unaffected.
+        Returns the ids of spawned runs.
+        """
+        async with self._sessions() as session:
+            due_ids = (
                 await session.scalars(
-                    select(Schedule)
-                    .where(Schedule.state == "active", Schedule.next_due_at <= now)
+                    select(Schedule.id)
+                    .where(Schedule.state == "active", Schedule.next_due_at <= self._clock.now())
                     .order_by(Schedule.next_due_at)
                 )
             ).all()
-            if not due_rows:
-                return []
+        spawned: list[int] = []
+        self._claim_failed = False
+        for schedule_id in due_ids:
+            if self._stopping:
+                break
+            try:
+                run_id = await self._claim(schedule_id)
+            except Exception:
+                # e.g. DB error at commit: this schedule's claim is rolled back (still due, so it
+                # is retried next tick); nothing was spawned for it.
+                self._claim_failed = True
+                log.exception("schedule=%s: claim failed and was rolled back", schedule_id)
+                continue
+            if run_id is not None:
+                spawned.append(run_id)
+        return spawned
+
+    async def _claim(self, schedule_id: str) -> int | None:
+        """One schedule, one transaction: repair stuck rows, write missed/skipped/running rows,
+        advance next_due_at, COMMIT, then spawn. Returns the spawned run id, if any."""
+        async with self._service.state_lock, self._sessions() as session:
+            now = self._clock.now()  # after the lock: waiting on it must not leave `now` stale
+            row = await session.get(Schedule, schedule_id)
+            if (
+                row is None
+                or row.state != "active"
+                or row.next_due_at is None
+                or row.next_due_at > now
+            ):
+                return None  # deleted, paused or already claimed since the scan
+
+            busy_run_id: int | None = None
+            repaired: list[int] = []
             running = (
                 await session.scalars(
-                    select(Run).where(
-                        Run.status == "running",
-                        Run.schedule_id.in_([r.id for r in due_rows]),
-                    )
+                    select(Run).where(Run.schedule_id == schedule_id, Run.status == "running")
                 )
             ).all()
-            busy: dict[
-                str, int
-            ] = {}  # schedule_id -> id of its run still in flight (e.g. long run)
-            repaired: list[int] = []
             for run in running:
-                if run.id in self._tasks:  # genuinely in flight in this process
-                    busy[run.schedule_id] = run.id
+                if run.id in self._tasks:  # genuinely in flight in this process (e.g. long run)
+                    busy_run_id = run.id
                     continue
                 # 'running' in the DB but no task here: its result failed to be recorded
                 # (logged when it happened). Close it as interrupted and carry on with the
@@ -258,7 +288,7 @@ class Scheduler:
                     "closing stuck run=%s schedule=%s as interrupted (result was never recorded); "
                     "continuing with the current occurrence",
                     run.id,
-                    run.schedule_id,
+                    schedule_id,
                 )
                 repaired.append(run.id)
                 await self._interrupt(
@@ -268,68 +298,70 @@ class Scheduler:
                     "result was not recorded; closed at next occurrence, not re-run",
                     retry=False,
                 )
-            for row in due_rows:
-                # Compute everything that can fail BEFORE writing any row for this schedule, so a
-                # bad schedule is skipped cleanly and cannot fail the tick for all the others.
-                try:
-                    missed, latest, total, exact = overdue(row, now)
-                    next_due_at = _next(row, now)
-                except Exception as exc:
-                    log.exception(
-                        "schedule=%s name=%r: cannot compute due times; auto-paused",
-                        row.id,
-                        row.name,
+
+            # Compute everything that can fail before writing occurrence rows.
+            try:
+                missed, latest, total, exact = overdue(row, now)
+                next_due_at = _next(row, now)
+            except Exception as exc:
+                log.exception(
+                    "schedule=%s name=%r: cannot compute due times; auto-paused", row.id, row.name
+                )
+                # Pause it: visible in the API (state + paused_reason), and the loop can't spin on
+                # an always-due schedule. Resume refuses until it is fixed.
+                row.state = "paused"
+                row.next_due_at = None
+                row.paused_reason = f"auto-paused: cannot compute due times: {exc}"
+                row.updated_at = now
+                await session.commit()
+                self._discard(repaired)
+                return None
+
+            for i, d in enumerate(missed):
+                reason = f"missed; coalesced into the occurrence due {latest.isoformat()}"
+                if i == len(missed) - 1 and total > len(missed):
+                    reason += (
+                        f" (+{total - len(missed)} further missed, not recorded)"
+                        if exact
+                        else " (+more further missed, not recorded or counted)"
                     )
-                    # Pause it: visible in the API (state + paused_reason), and the loop can't
-                    # spin on an always-due schedule. Resume refuses until it is fixed.
-                    row.state = "paused"
-                    row.next_due_at = None
-                    row.paused_reason = f"auto-paused: cannot compute due times: {exc}"
-                    row.updated_at = now
-                    continue
-                for i, d in enumerate(missed):
-                    reason = f"missed; coalesced into the occurrence due {latest.isoformat()}"
-                    if i == len(missed) - 1 and total > len(missed):
-                        reason += (
-                            f" (+{total - len(missed)} further missed, not recorded)"
-                            if exact
-                            else " (+more further missed, not recorded or counted)"
-                        )
-                    session.add(
-                        Run(schedule_id=row.id, due_at=d, attempt=1, status="missed", reason=reason)
-                    )
-                count = str(total) if exact else f">={total}"
-                late = f"late: {count} earlier occurrence(s) missed" if total else None
-                if row.id in busy:
-                    skip = f"previous run {busy[row.id]} still running"
-                    session.add(
-                        Run(
-                            schedule_id=row.id,
-                            due_at=latest,
-                            attempt=1,
-                            status="skipped",
-                            reason=f"{skip}; {late}" if late else skip,
-                        )
-                    )
-                else:
-                    run = Run(
+                session.add(
+                    Run(schedule_id=row.id, due_at=d, attempt=1, status="missed", reason=reason)
+                )
+            count = str(total) if exact else f">={total}"
+            late = f"late: {count} earlier occurrence(s) missed" if total else None
+            claimed: Run | None = None
+            if busy_run_id is not None:
+                skip = f"previous run {busy_run_id} still running"
+                session.add(
+                    Run(
                         schedule_id=row.id,
                         due_at=latest,
                         attempt=1,
-                        status="running",
-                        reason=late,
+                        status="skipped",
+                        reason=f"{skip}; {late}" if late else skip,
                     )
-                    session.add(run)
-                    claimed.append((run, self._spec(row)))
-                row.next_due_at = next_due_at
+                )
+            else:
+                claimed = Run(
+                    schedule_id=row.id, due_at=latest, attempt=1, status="running", reason=late
+                )
+                session.add(claimed)
+            row.next_due_at = next_due_at
+            spec = self._spec(row)
             await session.commit()  # <-- the claim. Nothing has been spawned yet.
-        for run_id in repaired:
-            self._output.discard(run_id)
 
-        for run, spec in claimed:
-            log.info("claimed run=%s schedule=%s due=%s", run.id, run.schedule_id, run.due_at)
-            self._spawn(run.id, run.schedule_id, spec, run.reason)
-        return [run.id for run, _ in claimed]
+            # No await between the commit and the spawn.
+            self._discard(repaired)
+            if claimed is None:
+                return None
+            log.info("claimed run=%s schedule=%s due=%s", claimed.id, schedule_id, latest)
+            self._spawn(claimed.id, schedule_id, spec, claimed.reason)
+            return claimed.id
+
+    def _discard(self, run_ids: list[int]) -> None:
+        for run_id in run_ids:
+            self._output.discard(run_id)
 
     def _spec(self, row: Schedule) -> ExecSpec:
         return ExecSpec(

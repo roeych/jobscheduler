@@ -323,3 +323,31 @@ async def test_bad_schedule_is_logged_and_does_not_block_others(client, app, clo
     assert (await client.get("/schedules")).status_code == 200
     exported = (await client.get("/schedules/export")).json()["schedules"]
     assert {e["name"] for e in exported} == {"good", "bad"}
+
+
+async def test_claim_failure_is_isolated_to_its_schedule(client, app, clock, caplog):
+    a = await make(client, name="a")
+    b = await make(client, name="b")
+    # Make a's claim fail at commit: a row already occupies (a, 12:01, attempt 1).
+    async with app.state.sessions() as session:
+        session.add(
+            Run(
+                schedule_id=a["id"],
+                due_at=datetime(2026, 1, 1, 12, 1, tzinfo=UTC),
+                attempt=1,
+                status="succeeded",
+            )
+        )
+        await session.commit()
+    clock.advance(seconds=60)
+    spawned = await app.state.scheduler.tick()
+    await app.state.scheduler.wait_idle()
+    assert len(spawned) == 1  # b still claimed and ran
+    assert [r.status for r in await runs(app, b["id"])] == ["succeeded"]
+    assert f"schedule={a['id']}: claim failed and was rolled back" in caplog.text
+    assert app.state.scheduler._claim_failed  # loop backs off instead of spinning
+    got = (await client.get(f"/schedules/{a['id']}")).json()
+    assert got["next_due_at"].startswith("2026-01-01T12:01:00")  # rolled back: still due
+    assert [r.status for r in await runs(app, a["id"])] == [
+        "succeeded"
+    ]  # only the pre-existing row

@@ -116,9 +116,18 @@ Route order note: `/schedules/export` and `/schedules/import` are declared befor
 - **Interval:** fixed-rate anchored on `created_at` (or the resume instant), i.e. `anchor + k·interval`; no drift.
 - **Loop:** one asyncio task. Sleep until `min(next_due_at)` of active schedules, or until woken by an API change
   (`asyncio.Event`). No fixed polling beyond a 30 s safety re-check. Timer resolution about 1 s.
-- **Claim (the core invariant).** For each due schedule, in ONE transaction: insert `Run(status=running,
-  attempt=1, started_at=now)` and set `schedule.next_due_at` to the next occurrence. Only after commit is the
-  process spawned. The loop is the sole claimant (single instance), plus the unique constraint as a backstop.
+- **Claim (the core invariant), one transaction per schedule.** A tick scans the ids of due schedules, then
+  claims each in its own transaction: re-read the schedule (skip if it was paused, deleted or claimed since the
+  scan), close any stuck run, write `missed`/`skipped` rows and the `Run(status=running, attempt=1)` row,
+  advance `schedule.next_due_at`, **commit**, then spawn immediately (no `await` between commit and spawn).
+  The loop is the sole claimant (single instance), plus the unique constraint as a backstop.
+  Why per schedule (decided over one transaction per tick): a DB error claiming one schedule (e.g. at commit)
+  rolls back only that schedule, which stays due and is retried next tick (logged at ERROR; the loop backs off
+  1 s instead of spinning); the others are claimed and run. The first due job starts after its own commit, not
+  after the whole batch, and the write lock is held briefly so run results and API writes interleave. Cost:
+  one fsync per claimed schedule instead of per tick (fine for tens to hundreds of simultaneous dues; batching
+  claims is the fallback if bursts grow). The guarantee is unchanged: it only needs each run's row committed
+  before its own spawn.
 - **Misfire policy: coalesce.** If more than one occurrence is overdue (downtime, slow loop), run **one**
   catch-up for the *latest* occurrence `<= now`, with `reason="late: N earlier occurrence(s) missed"`. The
   earlier overdue occurrences are recorded as `missed` rows, capped at the **earliest 100**; the 100th row's
@@ -144,8 +153,9 @@ Route order note: `/schedules/export` and `/schedules/import` are declared befor
   `running` covers both; `started_at` null means waiting. Keeps the claim atomic.)
 - **Outcome:** exit code 0 → `succeeded`, `success=true`. Non-zero → `failed`. Timeout → `timed_out`. Spawn error
   (bad cwd, missing shell) → `failed`, `exit_code=null`, `reason` set.
-- **Pause during a claim race:** pause/resume/delete take the same per-process asyncio lock as claim, so a claimed
-  occurrence either happened before the pause or doesn't happen.
+- **Pause during a claim race:** pause/resume/delete take the same per-process asyncio lock as each claim, so a
+  claimed occurrence either happened before the pause or doesn't happen. A pause between the scan and a claim is
+  honoured (the claim re-reads the schedule).
 
 ## 7. Crash recovery (startup sequence)
 
