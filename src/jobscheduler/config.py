@@ -14,6 +14,7 @@ class Settings:
     default_timeout_seconds: int = 3600
     output_limit_bytes: int = 8192
     shutdown_grace_seconds: float = 30.0
+    start_delay_warn_seconds: float = 5.0
     output_dir: str | None = None  # default: see resolved_output_dir()
     log_level: str = "INFO"
 
@@ -32,6 +33,9 @@ class Settings:
             ),
             log_level=os.environ.get("LOG_LEVEL", d.log_level),
             output_dir=os.environ.get("OUTPUT_DIR") or None,
+            start_delay_warn_seconds=float(
+                os.environ.get("START_DELAY_WARN_SECONDS", d.start_delay_warn_seconds)
+            ),
         )
 
     def resolved_output_dir(self) -> str:

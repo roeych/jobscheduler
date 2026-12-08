@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from .clock import Clock
 from .config import Settings
 from .executor import ExecSpec, execute
+from .metrics import Metrics
 from .models import Run, Schedule
 from .output import OutputStore
 from .service import ScheduleService
@@ -78,6 +79,7 @@ class Scheduler:
     ) -> None:
         self._sessions = sessions
         self._output = output
+        self.metrics = Metrics()
         self._service = service
         self._settings = settings
         self._clock = clock
@@ -91,6 +93,10 @@ class Scheduler:
 
     def start(self) -> None:
         self._loop_task = asyncio.create_task(self._run_forever(), name="scheduler-loop")
+
+    @property
+    def in_flight(self) -> int:
+        return len(self._tasks)
 
     @property
     def alive(self) -> bool:
@@ -184,6 +190,7 @@ class Scheduler:
             log.error("run=%s gave up after %s attempts", run.id, run.attempt)
         elif retry:
             next_attempt = Run(
+                claimed_at=now,
                 schedule_id=run.schedule_id,
                 due_at=run.due_at,
                 attempt=run.attempt + 1,
@@ -218,9 +225,11 @@ class Scheduler:
                     claimed.append((retry, self._spec(schedule)))
             await session.commit()
         self._output.wipe()  # nothing is in flight yet; also clears files of deleted schedules
+        self.metrics.inc("jobscheduler_runs_total", len(stale), status="interrupted")
+        self.metrics.inc("jobscheduler_recovered_runs_total", len(claimed))
         for run, spec in claimed:
             log.warning("recovered run=%s due=%s attempt=%s", run.id, run.due_at, run.attempt)
-            self._spawn(run.id, run.schedule_id, spec, run.reason)
+            self._spawn(run, spec, meter=False)  # start delay is only metered for tick claims
         return [run.id for run, _ in claimed]
 
     # -- claim -----------------------------------------------------------------------------
@@ -250,6 +259,7 @@ class Scheduler:
                 # e.g. DB error at commit: this schedule's claim is rolled back (still due, so it
                 # is retried next tick); nothing was spawned for it.
                 self._claim_failed = True
+                self.metrics.inc("jobscheduler_claim_failures_total")
                 log.exception("schedule=%s: claim failed and was rolled back", schedule_id)
                 continue
             if run_id is not None:
@@ -315,6 +325,8 @@ class Scheduler:
                 row.updated_at = now
                 await session.commit()
                 self._discard(repaired)
+                self._count_repaired(repaired)
+                self.metrics.inc("jobscheduler_schedules_auto_paused_total")
                 return None
 
             for i, d in enumerate(missed):
@@ -344,7 +356,12 @@ class Scheduler:
                 )
             else:
                 claimed = Run(
-                    schedule_id=row.id, due_at=latest, attempt=1, status="running", reason=late
+                    schedule_id=row.id,
+                    due_at=latest,
+                    attempt=1,
+                    status="running",
+                    reason=late,
+                    claimed_at=now,
                 )
                 session.add(claimed)
             row.next_due_at = next_due_at
@@ -353,11 +370,20 @@ class Scheduler:
 
             # No await between the commit and the spawn.
             self._discard(repaired)
+            self._count_repaired(repaired)
+            if missed:
+                self.metrics.inc("jobscheduler_runs_total", len(missed), status="missed")
             if claimed is None:
+                self.metrics.inc("jobscheduler_runs_total", status="skipped")
                 return None
             log.info("claimed run=%s schedule=%s due=%s", claimed.id, schedule_id, latest)
-            self._spawn(claimed.id, schedule_id, spec, claimed.reason)
+            self._spawn(claimed, spec, meter=True)
             return claimed.id
+
+    def _count_repaired(self, run_ids: list[int]) -> None:
+        if run_ids:
+            self.metrics.inc("jobscheduler_runs_total", len(run_ids), status="interrupted")
+            self.metrics.inc("jobscheduler_stuck_runs_closed_total", len(run_ids))
 
     def _discard(self, run_ids: list[int]) -> None:
         for run_id in run_ids:
@@ -373,11 +399,13 @@ class Scheduler:
 
     # -- execute ---------------------------------------------------------------------------
 
-    def _spawn(
-        self, run_id: int, schedule_id: str, spec: ExecSpec, claim_reason: str | None
-    ) -> None:
-        task = asyncio.create_task(self._execute(run_id, spec, claim_reason), name=f"run-{run_id}")
-        self._tasks[run_id] = (schedule_id, task)
+    def _spawn(self, run: Run, spec: ExecSpec, *, meter: bool) -> None:
+        """`meter`: record the start delay (tick claims only; recovery re-runs are not metered)."""
+        run_id = run.id
+        task = asyncio.create_task(
+            self._execute(run_id, run.due_at, spec, run.reason, meter), name=f"run-{run_id}"
+        )
+        self._tasks[run_id] = (run.schedule_id, task)
         task.add_done_callback(lambda _t: self._tasks.pop(run_id, None))
 
     async def _update_running(self, run_id: int, **values: object) -> None:
@@ -388,14 +416,43 @@ class Scheduler:
             )
             await session.commit()
 
-    async def _execute(self, run_id: int, spec: ExecSpec, claim_reason: str | None) -> None:
+    async def _execute(
+        self,
+        run_id: int,
+        due_at: datetime,
+        spec: ExecSpec,
+        claim_reason: str | None,
+        meter: bool,
+    ) -> None:
         try:
             async with self._sem:
-                started = self._clock.now()
+                started = self._clock.now()  # replaced by the actual spawn time in on_start
+                delay_ms: int | None = None
 
                 async def on_start(pid: int) -> None:
-                    await self._update_running(run_id, started_at=started, pid=pid)
-                    log.info("started run=%s pid=%s", run_id, pid)
+                    nonlocal started, delay_ms
+                    started = self._clock.now()  # process exists now
+                    if meter:
+                        delay = (started - due_at).total_seconds()
+                        delay_ms = int(delay * 1000)
+                        self.metrics.observe_start_delay(delay)
+                    await self._update_running(
+                        run_id, started_at=started, pid=pid, start_delay_ms=delay_ms
+                    )
+                    level = (
+                        logging.WARNING
+                        if delay_ms is not None
+                        and delay_ms > self._settings.start_delay_warn_seconds * 1000
+                        else logging.INFO
+                    )
+                    log.log(
+                        level,
+                        "started run=%s pid=%s due=%s start_delay_ms=%s",
+                        run_id,
+                        pid,
+                        due_at.isoformat(),
+                        delay_ms,
+                    )
 
                 stdout_path, stderr_path = self._output.paths(run_id)
                 result = await execute(
@@ -410,6 +467,7 @@ class Scheduler:
                     status=result.status,
                     success=result.success,
                     started_at=started,
+                    start_delay_ms=delay_ms,
                     finished_at=self._clock.now(),
                     duration_ms=result.duration_ms,
                     exit_code=result.exit_code,
@@ -422,6 +480,7 @@ class Scheduler:
                     reason="; ".join(x for x in (claim_reason, result.reason) if x) or None,
                 )
                 self._output.discard(run_id)  # tail is in the DB now
+                self.metrics.inc("jobscheduler_runs_total", status=result.status)
                 log.info(
                     "finished run=%s status=%s exit=%s", run_id, result.status, result.exit_code
                 )
@@ -430,6 +489,7 @@ class Scheduler:
             log.warning("run=%s cancelled; process group killed", run_id)
             raise
         except Exception:
+            self.metrics.inc("jobscheduler_record_failures_total")
             # Row stays 'running' (files kept). It is repaired and re-run when the schedule's next
             # occurrence is due, or at the next start, whichever comes first (at-least-once).
             log.exception(

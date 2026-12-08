@@ -91,7 +91,9 @@ class RunOut(BaseModel):
     attempt: int
     status: str
     success: bool | None
+    claimed_at: datetime | None
     started_at: datetime | None
+    start_delay_ms: int | None
     finished_at: datetime | None
     duration_ms: int | None
     exit_code: int | None

@@ -5,14 +5,15 @@ from typing import Annotated
 
 from fastapi import APIRouter, FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
-from sqlalchemy import text
+from fastapi.responses import JSONResponse, PlainTextResponse
+from sqlalchemy import func, select, text
 
 from .clock import Clock
 from .config import Settings
 from .db import create_engine, create_sessionmaker, init_db
 from .errors import AppError
 from .instance_lock import InstanceLock, lock_path_for
+from .models import Schedule
 from .output import OutputStore
 from .scheduler import Scheduler
 from .schemas import (
@@ -152,6 +153,36 @@ def create_app(
         if start_scheduler and not request.app.state.scheduler.alive:
             return _error(503, "scheduler_down", "scheduler loop is not running")
         return {"status": "ok"}
+
+    @app.get("/metrics", response_class=PlainTextResponse)
+    async def metrics(request: Request) -> PlainTextResponse:
+        """Prometheus text format."""
+        scheduler: Scheduler = request.app.state.scheduler
+        async with request.app.state.sessions() as session:
+            rows = await session.execute(
+                select(Schedule.state, func.count()).group_by(Schedule.state)
+            )
+            by_state = {state: count for state, count in rows}
+        gauges = [
+            (
+                "jobscheduler_scheduler_up",
+                "1 if the scheduler loop is running.",
+                {},
+                1 if scheduler.alive else 0,
+            ),
+            (
+                "jobscheduler_runs_in_flight",
+                "Runs executing or waiting for a slot.",
+                {},
+                scheduler.in_flight,
+            ),
+        ] + [
+            ("jobscheduler_schedules", "Schedules by state.", {"state": st}, by_state.get(st, 0))
+            for st in ("active", "paused")
+        ]
+        return PlainTextResponse(
+            scheduler.metrics.render(gauges), media_type="text/plain; version=0.0.4"
+        )
 
     @app.exception_handler(AppError)
     async def _app_error(_: Request, exc: AppError) -> JSONResponse:

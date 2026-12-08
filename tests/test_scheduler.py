@@ -199,6 +199,9 @@ async def test_recover_reruns_interrupted_occurrence(client, app):
     assert (second.status, second.attempt, second.due_at) == ("succeeded", 2, first.due_at)
     assert second.stdout == "again\n"
     assert second.reason == "re-run: attempt 1 was interrupted"
+    assert second.start_delay_ms is None and second.claimed_at is not None  # recovery: not metered
+    assert second.started_at is not None
+    assert app.state.scheduler.metrics.value("jobscheduler_recovered_runs_total") == 1
     assert await app.state.scheduler.recover() == []  # idempotent
 
 
@@ -351,3 +354,88 @@ async def test_claim_failure_is_isolated_to_its_schedule(client, app, clock, cap
     assert [r.status for r in await runs(app, a["id"])] == [
         "succeeded"
     ]  # only the pre-existing row
+
+
+async def test_start_delay_is_metered(client, app, clock, caplog):
+    import logging
+
+    caplog.set_level(logging.INFO, logger="jobscheduler.scheduler")
+    s = await make(client)
+    clock.advance(seconds=60 + 3)  # loop "woke" 3 s after due (12:01:03)
+    [run_id] = await app.state.scheduler.tick()
+    await app.state.scheduler.wait_idle()
+    run = (await client.get(f"/schedules/{s['id']}/runs/{run_id}")).json()
+    assert run["due_at"].startswith("2026-01-01T12:01:00")
+    assert run["claimed_at"].startswith("2026-01-01T12:01:03")
+    assert run["start_delay_ms"] == 3000
+    assert f"started run={run_id}" in caplog.text and "start_delay_ms=3000" in caplog.text
+    assert not [r for r in caplog.records if r.levelname == "WARNING" and "started run" in r.msg]
+
+    clock.advance(seconds=57 + 10)  # next due 12:02, now 12:02:10 -> over the 5 s threshold
+    [late_id] = await app.state.scheduler.tick()
+    await app.state.scheduler.wait_idle()
+    late = (await client.get(f"/schedules/{s['id']}/runs/{late_id}")).json()
+    assert late["start_delay_ms"] == 10000
+    assert any(r.levelname == "WARNING" and r.args and r.args[0] == late_id for r in caplog.records)
+
+
+async def test_start_delay_includes_waiting_for_a_slot(tmp_path, clock):
+    import httpx
+
+    from jobscheduler.api import create_app
+    from jobscheduler.config import Settings
+
+    settings = Settings(
+        database_url=f"sqlite+aiosqlite:///{tmp_path / 'q.db'}", max_concurrent_runs=1
+    )
+    app = create_app(settings, clock, start_scheduler=False)
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://t/api/v1") as c:
+            for n in ("a", "b"):
+                body = {"name": n, "interval_seconds": 60, "command": "sleep 0.5"}
+                assert (await c.post("/schedules", json=body)).status_code == 201
+            clock.advance(seconds=60)
+            sched = app.state.scheduler
+            ids = await sched.tick()
+            await asyncio.sleep(0.2)
+            clock.advance(seconds=2)  # second run is still queued behind the cap of 1
+            await sched.wait_idle()
+            async with app.state.sessions() as session:
+                rows = (await session.scalars(select(Run).where(Run.id.in_(ids)))).all()
+    delays = sorted(r.start_delay_ms for r in rows)
+    assert delays == [0, 2000]  # queueing for a slot counts toward the delay
+    assert all(r.claimed_at == r.due_at for r in rows)  # loop lag was zero; the rest is queueing
+
+
+async def test_metrics_endpoint(client, app, clock):
+    import httpx
+
+    await make(client, name="ok", command="true")
+    await make(client, name="bad", command="exit 1")
+    paused = await make(client, name="p")
+    await client.post(f"/schedules/{paused['id']}/pause")
+    clock.advance(seconds=60 + 2)  # both due 12:01, claimed 2 s late
+    await app.state.scheduler.tick()
+    await app.state.scheduler.wait_idle()
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c:
+        r = await c.get("/metrics")
+    assert r.status_code == 200 and r.headers["content-type"].startswith("text/plain")
+    body = r.text
+    for line in (
+        "jobscheduler_scheduler_up 0",  # loop not started in this fixture
+        "jobscheduler_runs_in_flight 0",
+        'jobscheduler_schedules{state="active"} 2',
+        'jobscheduler_schedules{state="paused"} 1',
+        'jobscheduler_runs_total{status="succeeded"} 1',
+        'jobscheduler_runs_total{status="failed"} 1',
+        "jobscheduler_claim_failures_total 0",
+        'jobscheduler_start_delay_seconds_bucket{le="1.0"} 0',
+        'jobscheduler_start_delay_seconds_bucket{le="2.0"} 2',
+        'jobscheduler_start_delay_seconds_bucket{le="+Inf"} 2',
+        "jobscheduler_start_delay_seconds_sum 4.0",
+        "jobscheduler_start_delay_seconds_count 2",
+    ):
+        assert line in body.splitlines(), line
+    assert "# TYPE jobscheduler_start_delay_seconds histogram" in body

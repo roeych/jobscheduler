@@ -43,6 +43,7 @@ Commands run via `/bin/sh -c` inside the container; install any binaries jobs ne
 | `OUTPUT_LIMIT_BYTES` | 8192 | tail kept per stream (stdout, stderr) |
 | `OUTPUT_DIR` | `run-output/` next to the DB | per-run output files while a job runs |
 | `SHUTDOWN_GRACE_SECONDS` | 30 | on SIGTERM, wait this long for in-flight runs |
+| `START_DELAY_WARN_SECONDS` | 5 | log a start at WARNING when it is later than this after `due_at` |
 | `HOST` / `PORT` / `LOG_LEVEL` | `127.0.0.1` / 8000 / INFO | (`HOST=0.0.0.0` in the image) |
 
 **Security:** the API is unauthenticated and executes arbitrary commands by design (auth is out of
@@ -70,8 +71,14 @@ curl -X POST localhost:8000/api/v1/schedules -H 'content-type: application/json'
 | `GET /schedules/export` | `{"version": 1, "schedules": [...]}` |
 | `POST /schedules/import?on_conflict=fail\|skip\|replace` | all-or-nothing, matched by name |
 | `GET /healthz` | DB reachable and scheduler loop alive |
+| `GET /metrics` | Prometheus text: schedules by state, runs in flight, run outcomes, failures, start-delay histogram |
 
 Run statuses: `running`, `succeeded`, `failed`, `timed_out`, `interrupted`, `skipped`, `missed`.
+
+Start delay: every run records `start_delay_ms` (from `due_at` until the process was spawned) and
+`claimed_at`, so `claimed_at − due_at` is scheduler lag and `started_at − claimed_at` is time spent
+waiting for a free slot (`MAX_CONCURRENT_RUNS`). Each start is logged with its delay. Only runs
+claimed by the scheduler are metered; recovery re-runs after a restart have no `start_delay_ms`.
 
 ## Develop
 

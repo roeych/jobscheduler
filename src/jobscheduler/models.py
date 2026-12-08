@@ -72,7 +72,10 @@ class Run(Base):
     # running | succeeded | failed | timed_out | interrupted | skipped | missed
     status: Mapped[str] = mapped_column(String(12))
     success: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    claimed_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
     started_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    # due_at -> process actually spawned. null if it never started (missed/skipped/spawn failure).
+    start_delay_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
     duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
     exit_code: Mapped[int | None] = mapped_column(Integer, nullable=True)

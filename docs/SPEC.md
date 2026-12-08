@@ -77,6 +77,8 @@ A normal failure (non-zero exit) is **not** retried; the next occurrence simply 
 | `status` | `running` \| `succeeded` \| `failed` \| `timed_out` \| `interrupted` \| `skipped` \| `missed` |
 | `success` | bool or null while running. True only for exit code 0 |
 | `started_at`, `finished_at` | UTC; null for `skipped`/`missed` |
+| `claimed_at` | UTC when the scheduler claimed this attempt (committed the row) |
+| `start_delay_ms` | **Start-delay meter:** `due_at` → process actually spawned (taken when the process exists). Null if it never started. Breakdown: `claimed_at − due_at` = scheduler/loop lag; `started_at − claimed_at` = waiting for a concurrency slot. Metered only for runs claimed by the scheduler tick; **null for recovery re-runs** (their delay would be downtime, not scheduler latency) |
 | `duration_ms` | integer |
 | `exit_code` | int or null (null if killed by signal, spawn failure, timeout, interrupted) |
 | `pid` | informational only (diagnostics); never used to signal processes |
@@ -223,6 +225,7 @@ of at-least-once plus no orphan cleanup; commands must tolerate it. Output of th
 - Single-instance enforcement: exclusive `flock` on `/data/scheduler.db.lock`; second instance exits with an error.
 - Config via env: `DATABASE_URL`, `MAX_CONCURRENT_RUNS` (16), `DEFAULT_TIMEOUT_SECONDS` (3600),
   `OUTPUT_LIMIT_BYTES` (8192), `OUTPUT_DIR` (`run-output/` next to the DB), `SHUTDOWN_GRACE_SECONDS` (30),
+  `START_DELAY_WARN_SECONDS` (5: a start later than this after `due_at` is logged at WARNING, else INFO),
   `LOG_LEVEL`.
 - Graceful shutdown (SIGTERM): stop claiming, let in-flight runs finish up to a 30 s grace; then kill the
   children this process itself spawned (we hold their handles). Their rows are deliberately **left `running`**,
@@ -240,6 +243,13 @@ of at-least-once plus no orphan cleanup; commands must tolerate it. Output of th
   running the same command now is preferred over delaying the current occurrence behind a retry. If the service
   restarts before the next occurrence, startup recovery handles the row instead and *does* re-run it.
   Limitation: a paused schedule, or one with a long period, stays stuck until its next due time or a restart.
+- **`GET /metrics`** (Prometheus text format, hand-written, no client dependency). Gauges at scrape time:
+  `jobscheduler_scheduler_up`, `jobscheduler_runs_in_flight`, `jobscheduler_schedules{state}`. Counters, per
+  process (reset on restart): `jobscheduler_runs_total{status}` (rows closed by this process: succeeded, failed,
+  timed_out, missed, skipped, interrupted), `jobscheduler_claim_failures_total`,
+  `jobscheduler_record_failures_total`, `jobscheduler_stuck_runs_closed_total`,
+  `jobscheduler_recovered_runs_total`, `jobscheduler_schedules_auto_paused_total`. Histogram:
+  `jobscheduler_start_delay_seconds` (tick-claimed runs only; buckets 0.1 s to 300 s).
 - Logging: structured single-line logs for claim, start, finish, recovery.
 - Container runs as non-root; image contains `sh` and common tools only. Binaries a job needs must be installed in
   the image (documented).
@@ -267,7 +277,7 @@ of at-least-once plus no orphan cleanup; commands must tolerate it. Output of th
 
 ## 13. Out of scope
 
-UI, multi-instance/leader election, writing a cron parser, hosting beyond local compose, authN/Z (decided out of scope), metrics endpoint, job output streaming, Alembic migrations, per-user tenancy.
+UI, multi-instance/leader election, writing a cron parser, hosting beyond local compose, authN/Z (decided out of scope), metrics beyond the basic `/metrics` endpoint, job output streaming, Alembic migrations, per-user tenancy.
 
 ## 14. Build plan (target ≈ 3.5 h)
 
