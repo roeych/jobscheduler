@@ -10,6 +10,7 @@ class Settings:
     max_concurrent_runs: int = 16
     default_timeout_seconds: int = 3600
     output_limit_bytes: int = 8192
+    shutdown_grace_seconds: float = 30.0
     log_level: str = "INFO"
 
     @classmethod
@@ -22,5 +23,8 @@ class Settings:
                 os.environ.get("DEFAULT_TIMEOUT_SECONDS", d.default_timeout_seconds)
             ),
             output_limit_bytes=int(os.environ.get("OUTPUT_LIMIT_BYTES", d.output_limit_bytes)),
+            shutdown_grace_seconds=float(
+                os.environ.get("SHUTDOWN_GRACE_SECONDS", d.shutdown_grace_seconds)
+            ),
             log_level=os.environ.get("LOG_LEVEL", d.log_level),
         )

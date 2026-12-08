@@ -30,7 +30,7 @@ async def clock() -> FakeClock:
 @pytest_asyncio.fixture
 async def app(tmp_path, clock):
     settings = Settings(database_url=f"sqlite+aiosqlite:///{tmp_path / 'test.db'}")
-    app = create_app(settings, clock)
+    app = create_app(settings, clock, start_scheduler=False)
     async with app.router.lifespan_context(app):
         yield app
 

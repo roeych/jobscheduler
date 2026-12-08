@@ -37,3 +37,9 @@ def next_due(
         return anchor_at + step
     k = (after - anchor_at) // step + 1
     return anchor_at + k * step
+
+
+def latest_cron_at_or_before(cron: str, timezone: str, now: datetime) -> datetime:
+    """Newest cron occurrence <= `now` (aware UTC). croniter's get_prev is strictly-before."""
+    start = (now + timedelta(microseconds=1)).astimezone(ZoneInfo(timezone))
+    return croniter(cron, start).get_prev(datetime).astimezone(UTC)

@@ -1,0 +1,16 @@
+services:
+  scheduler:
+    build: .
+    ports:
+      - "127.0.0.1:8000:8000"  # unauthenticated API that runs commands: keep it on localhost
+    environment:
+      LOG_LEVEL: INFO
+      MAX_CONCURRENT_RUNS: "16"
+      SHUTDOWN_GRACE_SECONDS: "30"
+    volumes:
+      - scheduler-data:/data
+    stop_grace_period: 40s  # > SHUTDOWN_GRACE_SECONDS so in-flight runs get their grace
+    restart: unless-stopped
+
+volumes:
+  scheduler-data:

@@ -107,18 +107,23 @@ Route order note: `/schedules/export` and `/schedules/import` are declared befor
 ## 6. Scheduling semantics
 
 - **Clock:** all stored times are UTC; cron evaluated in the schedule's timezone. DST: gaps and overlaps follow
-  `croniter` behaviour (skipped hour not run; repeated hour runs once per matching wall time). Documented, not
-  custom-handled. A `Clock` object is injectable for tests.
+  `croniter` behaviour, not custom-handled. Verified: a time inside the spring-forward gap (e.g. 02:30
+  Europe/Berlin on 2026-03-29) runs at the first valid instant after the gap (03:00 local), not skipped.
+  Fall-back overlap behaviour is unverified (see `docs/TODO.md`). A `Clock` object is injectable for tests.
 - **Interval:** fixed-rate anchored on `created_at` (or the resume instant), i.e. `anchor + k·interval`; no drift.
 - **Loop:** one asyncio task. Sleep until `min(next_due_at)` of active schedules, or until woken by an API change
   (`asyncio.Event`). No fixed polling beyond a 30 s safety re-check. Timer resolution about 1 s.
 - **Claim (the core invariant).** For each due schedule, in ONE transaction: insert `Run(status=running,
   attempt=1, started_at=now)` and set `schedule.next_due_at` to the next occurrence. Only after commit is the
   process spawned. The loop is the sole claimant (single instance), plus the unique constraint as a backstop.
-- **Misfire policy: coalesce.** If more than one occurrence is overdue (downtime, slow loop, resume of a very
-  late schedule), run **one** catch-up for the *latest* overdue `due_at`, flagged late. Earlier overdue
-  occurrences are recorded as `missed` rows (one per skipped occurrence, capped at 100 per catch-up, with the
-  rest summarised in one row's `reason`). `next_due_at` then advances to the first occurrence after now.
+- **Misfire policy: coalesce.** If more than one occurrence is overdue (downtime, slow loop), run **one**
+  catch-up for the *latest* occurrence `<= now`, with `reason="late: N earlier occurrence(s) missed"`. The
+  earlier overdue occurrences are recorded as `missed` rows, capped at the **earliest 100**; the 100th row's
+  reason notes the remainder. Counting: interval schedules are exact (arithmetic). Cron schedules find the
+  latest occurrence directly (`get_prev`) and walk forward at most 100 steps, so a long outage costs O(100),
+  not O(outage); beyond the cap the count is reported as a lower bound (`late: >=101 ...`,
+  `+more further missed, not recorded or counted`). `next_due_at` then advances to the first occurrence after
+  now.
 - **Overlap policy: skip and record.** If a run for the same schedule is still `running` when an occurrence is
   due, no process is started; a `skipped` row (`reason="previous run still running"`) is written and
   `next_due_at` advances. At most one live process per schedule.
@@ -141,6 +146,8 @@ Route order note: `/schedules/export` and `/schedules/import` are declared befor
    unrelated process through a reused PID).
 5. If `attempt < 3`, insert attempt+1 for the same `due_at` as `running` and execute it. Else leave
    `interrupted` and log an error.
+   The re-run happens even if the schedule was paused after the occurrence was claimed: the claim already
+   committed to running it.
 6. For schedules whose `next_due_at` has passed, normal misfire policy applies.
 7. Start the HTTP server and scheduler loop.
 
@@ -165,8 +172,9 @@ of at-least-once plus no orphan cleanup; commands must tolerate it. Output of th
 
 **Mandatory — kill-mid-run test** (`tests/test_crash_recovery.py`, real processes, no mocks of the guarantee):
 1. Start the service as a subprocess (`python -m jobscheduler`) with a temp SQLite file and a short interval
-   schedule created over HTTP. Command appends `start <pid>` to a marker file, sleeps ~5 s, appends `end`.
-2. Wait until the marker file shows `start`, then `SIGKILL` the service process (not the child).
+   schedule created over HTTP. Command appends `start <pid>` to a marker file, sleeps ~3 s, appends `end`.
+2. Wait until the marker file shows `start`, pause the schedule (so only this occurrence is in play; pause
+   does not touch the in-flight run), then `SIGKILL` the service process (not the child).
 3. Restart the service on the same DB.
 4. Assert, via the API and the marker file:
    - the schedule still exists, unchanged;
@@ -194,8 +202,11 @@ of at-least-once plus no orphan cleanup; commands must tolerate it. Output of th
 - Config via env: `DATABASE_URL`, `MAX_CONCURRENT_RUNS` (16), `DEFAULT_TIMEOUT_SECONDS` (3600),
   `OUTPUT_LIMIT_BYTES` (8192), `LOG_LEVEL`.
 - Graceful shutdown (SIGTERM): stop claiming, let in-flight runs finish up to a 30 s grace; then kill the
-  children this process itself spawned (we hold their handles) and mark those runs `interrupted`, so the next
-  start re-runs them (still at-least-once).
+  children this process itself spawned (we hold their handles). Their rows are deliberately **left `running`**,
+  so the next start's recovery marks them `interrupted` and re-runs them, exactly like a crash (one code path
+  for the guarantee). Grace is `SHUTDOWN_GRACE_SECONDS` (30).
+- Known liveness risk: if recording a run's result fails (DB error) while the service stays up, the row stays
+  `running` and later occurrences of that schedule are recorded as `skipped` until the next restart recovers it.
 - Logging: structured single-line logs for claim, start, finish, recovery.
 - Container runs as non-root; image contains `sh` and common tools only. Binaries a job needs must be installed in
   the image (documented).

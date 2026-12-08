@@ -12,6 +12,8 @@ from .clock import Clock
 from .config import Settings
 from .db import create_engine, create_sessionmaker, init_db
 from .errors import AppError
+from .instance_lock import InstanceLock, lock_path_for
+from .scheduler import Scheduler
 from .schemas import (
     ExportDoc,
     ImportResult,
@@ -76,6 +78,7 @@ async def resume_schedule(schedule_id: str, request: Request):
 @router.delete("/schedules/{schedule_id}", status_code=204)
 async def delete_schedule(schedule_id: str, request: Request) -> None:
     await _svc(request).delete(schedule_id)
+    await request.app.state.scheduler.cancel_schedule(schedule_id)  # kill in-flight process
 
 
 @router.get("/schedules/{schedule_id}/runs", response_model=RunPage)
@@ -99,23 +102,42 @@ def _error(status: int, code: str, message: str) -> JSONResponse:
     return JSONResponse(status_code=status, content={"error": {"code": code, "message": message}})
 
 
-def create_app(settings: Settings | None = None, clock: Clock | None = None) -> FastAPI:
+def create_app(
+    settings: Settings | None = None,
+    clock: Clock | None = None,
+    *,
+    start_scheduler: bool = True,
+) -> FastAPI:
+    """`start_scheduler=False` lets tests drive `app.state.scheduler.tick()` by hand."""
     settings = settings or Settings.from_env()
     clock = clock or Clock()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        lock_path = lock_path_for(settings.database_url)
+        lock = InstanceLock(lock_path) if lock_path else None
+        if lock:
+            lock.acquire()  # raises AlreadyRunningError -> startup fails
         engine = create_engine(settings.database_url)
         await init_db(engine)
         sessions = create_sessionmaker(engine)
         app.state.engine = engine
         app.state.sessions = sessions
         app.state.settings = settings
-        app.state.service = ScheduleService(sessions, clock)
+        service = ScheduleService(sessions, clock)
+        scheduler = Scheduler(sessions, service, settings, clock)
+        app.state.service = service
+        app.state.scheduler = scheduler
+        if start_scheduler:
+            await scheduler.recover()  # before the loop: re-run interrupted work first
+            scheduler.start()
         try:
             yield
         finally:
+            await scheduler.stop(settings.shutdown_grace_seconds)
             await engine.dispose()
+            if lock:
+                lock.release()
 
     app = FastAPI(title="JobScheduler", lifespan=lifespan)
     app.include_router(router)
@@ -124,6 +146,8 @@ def create_app(settings: Settings | None = None, clock: Clock | None = None) -> 
     async def healthz(request: Request):
         async with request.app.state.engine.connect() as conn:
             await conn.execute(text("SELECT 1"))
+        if start_scheduler and not request.app.state.scheduler.alive:
+            return _error(503, "scheduler_down", "scheduler loop is not running")
         return {"status": "ok"}
 
     @app.exception_handler(AppError)

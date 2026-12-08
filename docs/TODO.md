@@ -4,13 +4,19 @@
 
 Steps 1–3 are covered only by the happy paths in `tests/test_api.py` and `tests/test_triggers.py`. Still to write:
 
-- [ ] **DST edges** for cron schedules (spring-forward gap, fall-back overlap) in a non-UTC timezone.
-- [ ] **`@alias` crons** (`@hourly`, `@daily`): confirm accepted/rejected as the spec says.
+- [ ] **DST edges** for cron schedules: pin the spring-forward behaviour (gap time runs at 03:00 local) and
+      verify fall-back overlap (runs once or twice?) in a non-UTC timezone.
+- [ ] **`@alias` crons**: `@hourly` accepted, `@reboot` rejected (checked by hand, not in a test).
 - [ ] **Delete cascade**: deleting a schedule removes its runs (FK `ON DELETE CASCADE` with `PRAGMA foreign_keys=ON`).
 - [ ] **Cursor validation**: malformed/garbage cursors return 422 for schedules and runs.
 - [ ] **Limit bounds**: `limit=0` / `limit=201` return 422.
 - [ ] **PATCH** (if implemented).
-- [ ] **Pause/resume vs. in-flight run** once the executor exists (pause does not kill; delete does).
+- [ ] **Pause vs. in-flight run**: pause does not kill the running process (delete-kills is tested).
 - [ ] **Import `replace`** resets `next_due_at`/anchor; imported paused schedules stay paused with no `next_due_at`.
 - [ ] **Unknown fields** rejected (`extra="forbid"`) on create and import.
-- [ ] Steps 4–9 from `SPEC.md` §9: executor, claim atomicity, misfire/overlap, **kill-mid-run test (mandatory)**.
+- [ ] **Concurrency cap**: with `MAX_CONCURRENT_RUNS=1`, a waiting run has `started_at=null` until a slot frees.
+- [ ] **Graceful shutdown**: in-flight run past the grace is killed and its row left `running`.
+- [ ] **Output pipe held open** by a background grandchild: run finishes after drain grace with a reason note.
+- [ ] **Crash between claim commit and spawn** (row `running`, no process ever started): covered by the
+      same recovery path as the kill test, but not exercised by a dedicated test.
+- [ ] **SIGTERM end to end**: `docker compose stop` with a run longer than the grace -> re-run on next start.
