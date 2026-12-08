@@ -265,15 +265,15 @@ of at-least-once plus no orphan cleanup; commands must tolerate it. Output of th
 ## 12. Explicit assumptions
 
 1. One instance, one host, local disk; no clustering.
-2. Wall-clock is sane (NTP); backward clock jumps may cause one skipped or repeated occurrence.
+2. Wall-clock is sane (NTP). A forward jump is handled like downtime (coalesced); a backward jump delays the
+   next occurrence but cannot cause a duplicate claim.
 3. Commands are idempotent or tolerate being re-run after a crash.
 4. Cron is standard 5-field (no seconds, no `@reboot`); `@hourly`-style aliases accepted if `croniter` supports them.
 5. `due_at` has second precision.
-6. Run history is kept forever (decided); output is capped at 2×8 KiB per run, so growth is
-   dominated by row count. Follow-up: retention.
+6. Run history retention is not built (we didn't get to it): rows accumulate indefinitely. Output is capped
+   at 2×8 KiB per run, so growth is dominated by row count.
 7. Schedule names are unique and are the cross-environment identity.
-8. Success is only exit code 0; stderr output never affects status.
-9. No retry on ordinary failure; no backoff; no dependencies between jobs.
+8. No retry on ordinary failure; no backoff; no dependencies between jobs.
 
 ## 13. Out of scope
 
