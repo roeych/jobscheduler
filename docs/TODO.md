@@ -16,7 +16,9 @@ Steps 1–3 are covered only by the happy paths in `tests/test_api.py` and `test
 - [ ] **Unknown fields** rejected (`extra="forbid"`) on create and import.
 - [ ] **Concurrency cap**: with `MAX_CONCURRENT_RUNS=1`, a waiting run has `started_at=null` until a slot frees.
 - [ ] **Graceful shutdown**: in-flight run past the grace is killed and its row left `running`.
-- [ ] **Output pipe held open** by a background grandchild: run finishes after drain grace with a reason note.
+- [ ] **Output disk usage**: output files grow unbounded while a job runs (only the tail is kept after).
+      A runaway job can fill the data volume. Options: `RLIMIT_FSIZE`, or a size watchdog.
+- [ ] **Stuck run on a paused schedule**: stays `running` until resume + next due, or a restart.
 - [ ] **Crash between claim commit and spawn** (row `running`, no process ever started): covered by the
       same recovery path as the kill test, but not exercised by a dedicated test.
 - [ ] **SIGTERM end to end**: `docker compose stop` with a run longer than the grace -> re-run on next start.

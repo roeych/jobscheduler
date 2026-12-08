@@ -28,6 +28,9 @@ spawned, in the same transaction that advances the schedule's `next_due_at`. The
 - Execution on time during downtime (see misfire policy, §6).
 - Multi-instance safety (out of scope; single instance assumed, enforced with a lock file/DB lock, see §10).
 
+**One exception** (decided): a run whose result could not be recorded while the service kept running is
+closed as `interrupted` at the schedule's next occurrence and not re-run; see §10 "Stuck-run repair".
+
 **Bound on duplicates.** `max_attempts` per occurrence = 3 (crash recoveries only). A command that keeps killing
 the service ends as `interrupted` with no further attempt, so a poison job cannot crash-loop forever.
 A normal failure (non-zero exit) is **not** retried; the next occurrence simply runs on schedule.
@@ -77,7 +80,7 @@ A normal failure (non-zero exit) is **not** retried; the next occurrence simply 
 | `duration_ms` | integer |
 | `exit_code` | int or null (null if killed by signal, spawn failure, timeout, interrupted) |
 | `pid` | informational only (diagnostics); never used to signal processes |
-| `stdout`, `stderr` | captured output, text (UTF-8, `errors=replace`), only the **tail** is kept, each capped at 8 KiB (8192 bytes, `OUTPUT_LIMIT_BYTES`, under the 10 KB limit); when earlier output was dropped, `*_truncated=true`. Memory-bounded: the executor keeps a rolling buffer, never the full output. Flushed to the DB when the run finishes (so lost if the service is killed mid-run) |
+| `stdout`, `stderr` | captured output, text (UTF-8, `errors=replace`), only the **tail** is kept, each capped at 8 KiB (8192 bytes, `OUTPUT_LIMIT_BYTES`, under the 10 KB limit); when earlier output was dropped, `*_truncated=true`. The child writes straight to per-run files `<OUTPUT_DIR>/<run_id>.stdout/.stderr` (no pipes, no in-memory buffering); only the last 8 KiB is ever read: at finish (stored in the DB, files deleted), on `GET` of a `running` run (live tail, not stored), and by recovery/repair for an interrupted run (stored, files deleted). `OUTPUT_DIR` defaults to `run-output/` next to the SQLite file, so it shares the data volume and survives a restart |
 | `stdout_truncated`, `stderr_truncated` | bool |
 | `reason` | short text for `skipped`/`missed`/`interrupted`/spawn errors |
 
@@ -125,8 +128,17 @@ Route order note: `/schedules/export` and `/schedules/import` are declared befor
   `+more further missed, not recorded or counted`). `next_due_at` then advances to the first occurrence after
   now.
 - **Overlap policy: skip and record.** If a run for the same schedule is still `running` when an occurrence is
-  due, no process is started; a `skipped` row (`reason="previous run still running"`) is written and
-  `next_due_at` advances. At most one live process per schedule.
+  due (typically a long-running job), no process is started; a `skipped` row is written with
+  `reason="previous run <id> still running"` (plus `; late: N earlier occurrence(s) missed` when the occurrence
+  was also late) and `next_due_at` advances. At most one live process per schedule.
+- **Bad schedule isolation.** Due times for each schedule are computed before any row is written for it. If
+  that raises (e.g. a stored cron that no longer resolves after a tz-data change), the error is logged at ERROR
+  with the schedule id and name, nothing is written for it, and it is **auto-paused** (`state=paused`,
+  `next_due_at=null`, `paused_reason="auto-paused: cannot compute due times: ..."`, visible in the API); the other
+  schedules in the tick proceed. Resume is refused (422) while it is still broken; fix it with import
+  `on_conflict=replace` (or delete it). `paused_reason` is null for user pauses and cleared on resume/replace.
+  Validation rejects crons that never fire (e.g. `0 0 31 2 *`) up front. Responses don't re-validate stored
+  schedules, so such a row can still be read, listed, exported, paused or deleted.
 - **Concurrency cap:** global `MAX_CONCURRENT_RUNS` (default 16) via semaphore. An occurrence waiting for a slot
   still has its run row created at claim time; `started_at` is set when the process actually starts. (Row status
   `running` covers both; `started_at` null means waiting. Keeps the claim atomic.)
@@ -179,8 +191,8 @@ of at-least-once plus no orphan cleanup; commands must tolerate it. Output of th
 4. Assert, via the API and the marker file:
    - the schedule still exists, unchanged;
    - the first attempt is `interrupted`, attempt 2 for the **same `due_at`** reaches `succeeded` (at-least-once);
-   - the interrupted attempt's output is empty/absent and attempt 2's `stdout`/`stderr` contain what the command
-     printed (proves capture);
+   - the interrupted attempt keeps the output it produced before the kill (tailed from its file at recovery),
+     and attempt 2's `stdout` contains what the command printed (proves capture); output files are removed;
    - the test itself reaps any leftover child at teardown (the service does not).
    - no `(due_at, attempt)` duplicates; every executed start in the marker file maps to a run row (nothing ran
      unrecorded);
@@ -198,15 +210,26 @@ of at-least-once plus no orphan cleanup; commands must tolerate it. Output of th
 
 - `docker compose up` builds the image and starts one service on port 8000 with a named volume at `/data`
   (`DATABASE_URL=sqlite+aiosqlite:////data/scheduler.db`).
-- Single-instance enforcement: exclusive `flock` on `/data/scheduler.lock`; second instance exits with an error.
+- Single-instance enforcement: exclusive `flock` on `/data/scheduler.db.lock`; second instance exits with an error.
 - Config via env: `DATABASE_URL`, `MAX_CONCURRENT_RUNS` (16), `DEFAULT_TIMEOUT_SECONDS` (3600),
-  `OUTPUT_LIMIT_BYTES` (8192), `LOG_LEVEL`.
+  `OUTPUT_LIMIT_BYTES` (8192), `OUTPUT_DIR` (`run-output/` next to the DB), `SHUTDOWN_GRACE_SECONDS` (30),
+  `LOG_LEVEL`.
 - Graceful shutdown (SIGTERM): stop claiming, let in-flight runs finish up to a 30 s grace; then kill the
   children this process itself spawned (we hold their handles). Their rows are deliberately **left `running`**,
   so the next start's recovery marks them `interrupted` and re-runs them, exactly like a crash (one code path
   for the guarantee). Grace is `SHUTDOWN_GRACE_SECONDS` (30).
-- Known liveness risk: if recording a run's result fails (DB error) while the service stays up, the row stays
-  `running` and later occurrences of that schedule are recorded as `skipped` until the next restart recovers it.
+- **Stuck-run repair.** If recording a run's result fails (e.g. DB error) while the service stays up, the row
+  stays `running` and the failure is logged at ERROR (`run=<id> failed to execute/record ...`). The output files
+  are kept. A `running` row with no in-flight task in this process can only be such a row (single instance;
+  recovery runs before the loop), so when that schedule's **next occurrence is due**, the tick closes it in the
+  claim transaction: the row becomes `interrupted` (reason `result was not recorded; closed at next occurrence,
+  not re-run`, output tail kept from its files) and the **current occurrence runs normally**. Logged at WARNING
+  (`closing stuck run=<id> ...`).
+  **Decision / exception to §2:** the stuck occurrence is *not* re-run; the current occurrence supersedes it.
+  Rationale: its process was started (it ran, or was killed because its start could not be recorded), and
+  running the same command now is preferred over delaying the current occurrence behind a retry. If the service
+  restarts before the next occurrence, startup recovery handles the row instead and *does* re-run it.
+  Limitation: a paused schedule, or one with a long period, stays stuck until its next due time or a restart.
 - Logging: structured single-line logs for claim, start, finish, recovery.
 - Container runs as non-root; image contains `sh` and common tools only. Binaries a job needs must be installed in
   the image (documented).

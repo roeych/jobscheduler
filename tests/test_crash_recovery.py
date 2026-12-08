@@ -76,7 +76,10 @@ def _starts(marker: Path) -> list[int]:
 
 def test_sigkill_mid_run_then_restart_reruns_the_occurrence(tmp_path):
     db, log, marker = tmp_path / "scheduler.db", tmp_path / "service.log", tmp_path / "marker"
-    command = f'echo "start $$" >> {marker}; sleep 3; echo "end $$" >> {marker}; echo job-output'
+    command = (
+        f'echo "start $$" >> {marker}; echo before-crash; sleep 3; '
+        f'echo "end $$" >> {marker}; echo job-output'
+    )
     leftover_pids: list[int] = []
 
     svc = Service(db, log)
@@ -132,7 +135,11 @@ def test_sigkill_mid_run_then_restart_reruns_the_occurrence(tmp_path):
     assert first["id"] == in_flight["id"] and first["success"] is False
     assert first["reason"] == "service stopped while running"
     assert second["exit_code"] == 0 and second["success"] is True
-    assert second["stdout"] == "job-output\n"  # output captured for the retry
+    # interrupted attempt's output is kept (tailed from its file at recovery). The pre-crash child
+    # may still be writing when recovery reads it, so only the prefix is deterministic.
+    assert first["stdout"].startswith("before-crash\n")
+    assert second["stdout"] == "before-crash\njob-output\n"  # output captured for the retry
+    assert not list((tmp_path / "run-output").iterdir())  # output files cleaned up
     assert second["reason"] == "re-run: attempt 1 was interrupted"
 
     # --- Nothing ran silently: every start in the marker maps to a recorded attempt.

@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import os
+import tempfile
 from dataclasses import dataclass
+
+from sqlalchemy.engine import make_url
 
 
 @dataclass(frozen=True)
@@ -11,6 +14,7 @@ class Settings:
     default_timeout_seconds: int = 3600
     output_limit_bytes: int = 8192
     shutdown_grace_seconds: float = 30.0
+    output_dir: str | None = None  # default: see resolved_output_dir()
     log_level: str = "INFO"
 
     @classmethod
@@ -27,4 +31,14 @@ class Settings:
                 os.environ.get("SHUTDOWN_GRACE_SECONDS", d.shutdown_grace_seconds)
             ),
             log_level=os.environ.get("LOG_LEVEL", d.log_level),
+            output_dir=os.environ.get("OUTPUT_DIR") or None,
         )
+
+    def resolved_output_dir(self) -> str:
+        """OUTPUT_DIR, else `run-output/` next to a SQLite file (same volume), else a temp dir."""
+        if self.output_dir:
+            return self.output_dir
+        url = make_url(self.database_url)
+        if url.get_backend_name() == "sqlite" and url.database and url.database != ":memory:":
+            return os.path.join(os.path.dirname(os.path.abspath(url.database)), "run-output")
+        return os.path.join(tempfile.gettempdir(), "jobscheduler-output")

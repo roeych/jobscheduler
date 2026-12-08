@@ -9,8 +9,12 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from .triggers import validate_cron, validate_timezone
 
 
-class ScheduleIn(BaseModel):
-    """Create / import / export shape of a schedule (no ids, no runtime state)."""
+class ScheduleFields(BaseModel):
+    """The user-facing fields of a schedule, without validation rules.
+
+    Responses use this (not ScheduleIn) so a stored schedule that no longer validates (e.g. a cron
+    that stopped resolving after a tz-data change) can still be read, listed and exported.
+    """
 
     model_config = ConfigDict(extra="forbid")
 
@@ -23,6 +27,10 @@ class ScheduleIn(BaseModel):
     cwd: str | None = None
     timeout_seconds: int | None = Field(default=None, ge=1)
     state: Literal["active", "paused"] = "active"
+
+
+class ScheduleIn(ScheduleFields):
+    """Create / import shape of a schedule: validated."""
 
     @field_validator("command")
     @classmethod
@@ -59,10 +67,11 @@ class ScheduleIn(BaseModel):
         return self
 
 
-class ScheduleOut(ScheduleIn):
+class ScheduleOut(ScheduleFields):
     model_config = ConfigDict(extra="forbid", from_attributes=True)
 
     id: str
+    paused_reason: str | None = None
     next_due_at: datetime | None
     created_at: datetime
     updated_at: datetime
@@ -111,6 +120,13 @@ class ExportDoc(BaseModel):
         if len(names) != len(set(names)):
             raise ValueError("duplicate schedule names in document")
         return self
+
+
+class ExportOut(BaseModel):
+    """Export document as produced (not re-validated; importing it validates)."""
+
+    version: Literal[1]
+    schedules: list[ScheduleFields]
 
 
 class ImportResult(BaseModel):

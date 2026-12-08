@@ -30,5 +30,7 @@ def test_validators():
     assert validate_cron("*/5 * * * *")
     assert not validate_cron("not a cron")
     assert not validate_cron("* * * *")
+    assert not validate_cron("0 0 31 2 *")  # Feb 31: never fires
+    assert validate_cron("0 0 29 2 *")  # leap day: fires
     assert validate_timezone("Europe/Berlin")
     assert not validate_timezone("Mars/Base")

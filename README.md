@@ -21,6 +21,11 @@ Downtime: overdue occurrences are coalesced into one late run; the rest are reco
 Overlap: if the previous run of a schedule is still going, the occurrence is recorded as `skipped`.
 Success is exit code 0; anything else (including timeout) is a failure and is not retried.
 
+Output: jobs write to per-run files under `OUTPUT_DIR`; only the last 8 KiB per stream is read and
+stored. `GET /schedules/{id}/runs/{run_id}` on a running run shows the live tail. If a run's result
+cannot be saved (logged at ERROR), the schedule's next occurrence closes the stuck row as
+`interrupted` (logged at WARNING) and runs normally; the stuck occurrence is not re-run.
+
 ## Run
 
 ```sh
@@ -36,6 +41,7 @@ Commands run via `/bin/sh -c` inside the container; install any binaries jobs ne
 | `MAX_CONCURRENT_RUNS` | 16 | global cap on running processes |
 | `DEFAULT_TIMEOUT_SECONDS` | 3600 | when a schedule sets none |
 | `OUTPUT_LIMIT_BYTES` | 8192 | tail kept per stream (stdout, stderr) |
+| `OUTPUT_DIR` | `run-output/` next to the DB | per-run output files while a job runs |
 | `SHUTDOWN_GRACE_SECONDS` | 30 | on SIGTERM, wait this long for in-flight runs |
 | `HOST` / `PORT` / `LOG_LEVEL` | `127.0.0.1` / 8000 / INFO | (`HOST=0.0.0.0` in the image) |
 

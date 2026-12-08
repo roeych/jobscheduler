@@ -14,7 +14,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from .clock import Clock
 from .errors import ConflictError, NotFoundError, ValidationFailed
 from .models import Run, Schedule
-from .schemas import ExportDoc, ImportResult, ScheduleIn
+from .output import OutputStore
+from .schemas import ExportDoc, ExportOut, ImportResult, ScheduleFields, ScheduleIn
 from .triggers import next_due
 
 OnConflict = Literal["fail", "skip", "replace"]
@@ -38,9 +39,15 @@ def _clamp(limit: int) -> int:
 
 
 class ScheduleService:
-    def __init__(self, sessions: async_sessionmaker[AsyncSession], clock: Clock) -> None:
+    def __init__(
+        self,
+        sessions: async_sessionmaker[AsyncSession],
+        clock: Clock,
+        output: OutputStore | None = None,
+    ) -> None:
         self._sessions = sessions
         self._clock = clock
+        self._output = output
         # Serialises schedule mutations with the scheduler's claim step (step 5).
         self.state_lock = asyncio.Lock()
         # Set whenever the due-time picture may have changed; the scheduler loop waits on it.
@@ -60,6 +67,7 @@ class ScheduleService:
         row.cwd = data.cwd
         row.timeout_seconds = data.timeout_seconds
         row.state = data.state
+        row.paused_reason = None
         row.anchor_at = now
         row.updated_at = now
         row.next_due_at = self._compute_next(row, now) if row.state == "active" else None
@@ -114,6 +122,7 @@ class ScheduleService:
             row = await self._get(session, schedule_id)
             if row.state != "paused":
                 row.state = "paused"
+                row.paused_reason = None
                 row.next_due_at = None
                 row.updated_at = self._clock.now()
                 await session.commit()
@@ -125,9 +134,16 @@ class ScheduleService:
             row = await self._get(session, schedule_id)
             if row.state != "active":
                 now = self._clock.now()
-                row.state = "active"
                 row.anchor_at = now  # paused time is never back-filled
-                row.next_due_at = self._compute_next(row, now)
+                try:
+                    row.next_due_at = self._compute_next(row, now)
+                except Exception as exc:  # e.g. auto-paused schedule that is still broken
+                    raise ValidationFailed(
+                        f"cannot resume: next due time cannot be computed ({exc}); "
+                        "replace the schedule (import with on_conflict=replace) or delete it"
+                    ) from exc
+                row.state = "active"
+                row.paused_reason = None
                 row.updated_at = now
                 await session.commit()
         self.wake.set()
@@ -170,17 +186,22 @@ class ScheduleService:
             run = await session.get(Run, run_id)
         if run is None or run.schedule_id != schedule_id:
             raise NotFoundError(f"run {run_id} not found for schedule {schedule_id}")
+        if run.status == "running" and self._output is not None and self._output.exists(run.id):
+            # Live tail, read from the run's output files on demand (not persisted).
+            out, err = self._output.tail(run.id)
+            run.stdout, run.stdout_truncated = out.text, out.truncated
+            run.stderr, run.stderr_truncated = err.text, err.truncated
         return run
 
     # -- export / import -------------------------------------------------------------------
 
-    async def export(self) -> ExportDoc:
+    async def export(self) -> ExportOut:
         async with self._sessions() as session:
             rows = (await session.scalars(select(Schedule).order_by(Schedule.name))).all()
-        return ExportDoc(
+        return ExportOut(
             version=1,
             schedules=[
-                ScheduleIn(
+                ScheduleFields(
                     name=r.name,
                     cron=r.cron,
                     interval_seconds=r.interval_seconds,

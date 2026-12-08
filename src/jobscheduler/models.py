@@ -50,6 +50,8 @@ class Schedule(Base):
     cwd: Mapped[str | None] = mapped_column(Text, nullable=True)
     timeout_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
     state: Mapped[str] = mapped_column(String(10), default="active")  # active | paused
+    # Set only when the scheduler paused it itself (e.g. due times can't be computed); else null.
+    paused_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     # Interval schedules fire at anchor_at + k * interval (fixed rate, no drift).
     anchor_at: Mapped[datetime] = mapped_column(UTCDateTime)
     next_due_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True, index=True)

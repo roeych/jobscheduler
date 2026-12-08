@@ -1,16 +1,29 @@
 import asyncio
 import os
+import sys
 import time
 
 import pytest
 
-from jobscheduler.executor import ExecSpec, TailBuffer, execute
+from jobscheduler.executor import ExecSpec, execute
+from jobscheduler.output import tail_file
 
 LIMIT = 8192
 
 
+@pytest.fixture(autouse=True)
+def _out_dir(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys.modules[__name__], "OUT", tmp_path / "out", raising=False)
+    (tmp_path / "out").mkdir()
+
+
 async def run(cmd: str, **kw) -> object:
-    return await execute(ExecSpec(command=cmd, **kw), output_limit=LIMIT)
+    return await execute(
+        ExecSpec(command=cmd, **kw),
+        stdout_path=OUT / "1.stdout",  # noqa: F821 (set by the autouse fixture)
+        stderr_path=OUT / "1.stderr",  # noqa: F821
+        output_limit=LIMIT,
+    )
 
 
 async def test_success_captures_stdout_stderr_env_cwd(tmp_path):
@@ -37,10 +50,25 @@ async def test_only_tail_is_kept():
     assert r.stdout.endswith("END-MARKER\n")
 
 
-def test_tail_buffer_does_not_split_utf8():
-    b = TailBuffer(5)
-    b.feed("ééé".encode())  # 6 bytes -> keeps last 5, starting mid-sequence
-    assert b.truncated and b.text() == "éé"
+def test_tail_does_not_split_utf8(tmp_path):
+    p = tmp_path / "f"
+    p.write_bytes("ééé".encode())  # 6 bytes -> last 5 start mid-sequence
+    t = tail_file(p, 5)
+    assert t.truncated and t.text == "éé"
+    assert tail_file(tmp_path / "missing", 5).text == ""
+
+
+async def test_output_goes_to_files_not_memory():
+    await run("echo to-file; echo err >&2")
+    assert (OUT / "1.stdout").read_text() == "to-file\n"  # noqa: F821
+    assert (OUT / "1.stderr").read_text() == "err\n"  # noqa: F821
+
+
+async def test_background_child_holding_output_does_not_block():
+    t0 = time.monotonic()
+    r = await run("(sleep 5) & echo quick")
+    assert r.status == "succeeded" and r.stdout == "quick\n"
+    assert time.monotonic() - t0 < 2  # no pipe to drain
 
 
 async def test_timeout_kills_process_group(tmp_path):

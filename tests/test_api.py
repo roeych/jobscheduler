@@ -25,6 +25,7 @@ async def test_create_read_list_delete(client):
 async def test_validation_and_conflict(client):
     for bad in (
         {"cron": "garbage"},
+        {"cron": "0 0 31 2 *"},  # valid syntax, never fires
         {"timezone": "Mars/Base"},
         {"interval_seconds": 10},  # both triggers
         {"cwd": "relative/path"},

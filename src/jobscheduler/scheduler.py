@@ -19,6 +19,7 @@ from .clock import Clock
 from .config import Settings
 from .executor import ExecSpec, execute
 from .models import Run, Schedule
+from .output import OutputStore
 from .service import ScheduleService
 from .triggers import latest_cron_at_or_before, next_due
 
@@ -72,8 +73,10 @@ class Scheduler:
         service: ScheduleService,
         settings: Settings,
         clock: Clock,
+        output: OutputStore,
     ) -> None:
         self._sessions = sessions
+        self._output = output
         self._service = service
         self._settings = settings
         self._clock = clock
@@ -111,9 +114,12 @@ class Scheduler:
     async def cancel_schedule(self, schedule_id: str) -> None:
         """Kill in-flight runs of a (deleted) schedule."""
         tasks = [t for sid, t in self._tasks.values() if sid == schedule_id]
+        ids = [rid for rid, (sid, _) in self._tasks.items() if sid == schedule_id]
         for t in tasks:
             t.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        for rid in ids:
+            self._output.discard(rid)
 
     async def wait_idle(self) -> None:
         """Wait for all in-flight runs to finish (tests)."""
@@ -151,7 +157,38 @@ class Scheduler:
         secs = (nxt - self._clock.now()).total_seconds()
         return max(0.0, min(secs, MAX_IDLE_SECONDS))
 
-    # -- recovery --------------------------------------------------------------------------
+    # -- interruption (shared by startup recovery and per-tick repair) ----------------------
+
+    async def _interrupt(
+        self, session: AsyncSession, run: Run, now: datetime, note: str, *, retry: bool
+    ) -> Run | None:
+        """Close an abandoned 'running' row; with `retry`, below MAX_ATTEMPTS add the next attempt.
+
+        Keeps whatever output the abandoned attempt left in its files. The caller commits, then
+        discards the files and spawns the returned retry -- the same claim-before-spawn rule.
+        """
+        out, err = self._output.tail(run.id)
+        if self._output.exists(run.id):
+            run.stdout, run.stdout_truncated = out.text, out.truncated
+            run.stderr, run.stderr_truncated = err.text, err.truncated
+        run.status = "interrupted"
+        run.success = False
+        run.finished_at = now
+        next_attempt: Run | None = None
+        if retry and run.attempt >= MAX_ATTEMPTS:
+            note += f"; max attempts ({MAX_ATTEMPTS}) reached, not re-run"
+            log.error("run=%s gave up after %s attempts", run.id, run.attempt)
+        elif retry:
+            next_attempt = Run(
+                schedule_id=run.schedule_id,
+                due_at=run.due_at,
+                attempt=run.attempt + 1,
+                status="running",
+                reason=f"re-run: attempt {run.attempt} was interrupted",
+            )
+            session.add(next_attempt)
+        run.reason = f"{run.reason}; {note}" if run.reason else note
+        return next_attempt
 
     async def recover(self) -> list[int]:
         """Run once at startup, before the loop. Returns the run ids of re-started attempts.
@@ -168,27 +205,15 @@ class Scheduler:
                 await session.scalars(select(Run).where(Run.status == "running").order_by(Run.id))
             ).all()
             for run in stale:
-                run.status = "interrupted"
-                run.success = False
-                run.finished_at = now
-                note = "service stopped while running"
-                if run.attempt >= MAX_ATTEMPTS:
-                    note += f"; max attempts ({MAX_ATTEMPTS}) reached, not re-run"
-                    log.error("run=%s gave up after %s attempts", run.id, run.attempt)
-                else:
+                retry = await self._interrupt(
+                    session, run, now, "service stopped while running", retry=True
+                )
+                if retry is not None:
                     schedule = await session.get(Schedule, run.schedule_id)
                     assert schedule is not None  # FK cascade guarantees it
-                    retry = Run(
-                        schedule_id=run.schedule_id,
-                        due_at=run.due_at,
-                        attempt=run.attempt + 1,
-                        status="running",
-                        reason=f"re-run: attempt {run.attempt} was interrupted",
-                    )
-                    session.add(retry)
                     claimed.append((retry, self._spec(schedule)))
-                run.reason = f"{run.reason}; {note}" if run.reason else note
             await session.commit()
+        self._output.wipe()  # nothing is in flight yet; also clears files of deleted schedules
         for run, spec in claimed:
             log.warning("recovered run=%s due=%s attempt=%s", run.id, run.due_at, run.attempt)
             self._spawn(run.id, run.schedule_id, spec, run.reason)
@@ -198,9 +223,9 @@ class Scheduler:
 
     async def tick(self) -> list[int]:
         """Claim every due occurrence in one transaction, then spawn. Returns spawned run ids."""
-        now = self._clock.now()
         claimed: list[tuple[Run, ExecSpec]] = []
         async with self._service.state_lock, self._sessions() as session:
+            now = self._clock.now()  # after the lock: waiting on it must not leave `now` stale
             due_rows = (
                 await session.scalars(
                     select(Schedule)
@@ -210,20 +235,60 @@ class Scheduler:
             ).all()
             if not due_rows:
                 return []
-            busy = set(
-                (
-                    await session.scalars(
-                        select(Run.schedule_id).where(
-                            Run.status == "running",
-                            Run.schedule_id.in_([r.id for r in due_rows]),
-                        )
+            running = (
+                await session.scalars(
+                    select(Run).where(
+                        Run.status == "running",
+                        Run.schedule_id.in_([r.id for r in due_rows]),
                     )
-                ).all()
-            )
+                )
+            ).all()
+            busy: dict[
+                str, int
+            ] = {}  # schedule_id -> id of its run still in flight (e.g. long run)
+            repaired: list[int] = []
+            for run in running:
+                if run.id in self._tasks:  # genuinely in flight in this process
+                    busy[run.schedule_id] = run.id
+                    continue
+                # 'running' in the DB but no task here: its result failed to be recorded
+                # (logged when it happened). Close it as interrupted and carry on with the
+                # current occurrence -- the stuck occurrence is NOT re-run (decision, see SPEC §10).
+                log.warning(
+                    "closing stuck run=%s schedule=%s as interrupted (result was never recorded); "
+                    "continuing with the current occurrence",
+                    run.id,
+                    run.schedule_id,
+                )
+                repaired.append(run.id)
+                await self._interrupt(
+                    session,
+                    run,
+                    now,
+                    "result was not recorded; closed at next occurrence, not re-run",
+                    retry=False,
+                )
             for row in due_rows:
-                missed, latest, total, exact = overdue(row, now)
+                # Compute everything that can fail BEFORE writing any row for this schedule, so a
+                # bad schedule is skipped cleanly and cannot fail the tick for all the others.
+                try:
+                    missed, latest, total, exact = overdue(row, now)
+                    next_due_at = _next(row, now)
+                except Exception as exc:
+                    log.exception(
+                        "schedule=%s name=%r: cannot compute due times; auto-paused",
+                        row.id,
+                        row.name,
+                    )
+                    # Pause it: visible in the API (state + paused_reason), and the loop can't
+                    # spin on an always-due schedule. Resume refuses until it is fixed.
+                    row.state = "paused"
+                    row.next_due_at = None
+                    row.paused_reason = f"auto-paused: cannot compute due times: {exc}"
+                    row.updated_at = now
+                    continue
                 for i, d in enumerate(missed):
-                    reason = f"missed; coalesced into the run due {latest.isoformat()}"
+                    reason = f"missed; coalesced into the occurrence due {latest.isoformat()}"
                     if i == len(missed) - 1 and total > len(missed):
                         reason += (
                             f" (+{total - len(missed)} further missed, not recorded)"
@@ -234,14 +299,16 @@ class Scheduler:
                         Run(schedule_id=row.id, due_at=d, attempt=1, status="missed", reason=reason)
                     )
                 count = str(total) if exact else f">={total}"
+                late = f"late: {count} earlier occurrence(s) missed" if total else None
                 if row.id in busy:
+                    skip = f"previous run {busy[row.id]} still running"
                     session.add(
                         Run(
                             schedule_id=row.id,
                             due_at=latest,
                             attempt=1,
                             status="skipped",
-                            reason="previous run still running",
+                            reason=f"{skip}; {late}" if late else skip,
                         )
                     )
                 else:
@@ -250,12 +317,14 @@ class Scheduler:
                         due_at=latest,
                         attempt=1,
                         status="running",
-                        reason=f"late: {count} earlier occurrence(s) missed" if total else None,
+                        reason=late,
                     )
                     session.add(run)
                     claimed.append((run, self._spec(row)))
-                row.next_due_at = _next(row, now)
+                row.next_due_at = next_due_at
             await session.commit()  # <-- the claim. Nothing has been spawned yet.
+        for run_id in repaired:
+            self._output.discard(run_id)
 
         for run, spec in claimed:
             log.info("claimed run=%s schedule=%s due=%s", run.id, run.schedule_id, run.due_at)
@@ -296,8 +365,13 @@ class Scheduler:
                     await self._update_running(run_id, started_at=started, pid=pid)
                     log.info("started run=%s pid=%s", run_id, pid)
 
+                stdout_path, stderr_path = self._output.paths(run_id)
                 result = await execute(
-                    spec, output_limit=self._settings.output_limit_bytes, on_start=on_start
+                    spec,
+                    stdout_path=stdout_path,
+                    stderr_path=stderr_path,
+                    output_limit=self._settings.output_limit_bytes,
+                    on_start=on_start,
                 )
                 await self._update_running(
                     run_id,
@@ -315,13 +389,19 @@ class Scheduler:
                     # keep the claim-time note (e.g. "late: ...") alongside any execution note
                     reason="; ".join(x for x in (claim_reason, result.reason) if x) or None,
                 )
+                self._output.discard(run_id)  # tail is in the DB now
                 log.info(
                     "finished run=%s status=%s exit=%s", run_id, result.status, result.exit_code
                 )
         except asyncio.CancelledError:
-            # Row intentionally left 'running': recovery re-runs it (or it was deleted).
+            # Row intentionally left 'running' (files kept): recovery re-runs it, or it was deleted.
             log.warning("run=%s cancelled; process group killed", run_id)
             raise
         except Exception:
-            # Row stays 'running' -> recovered and re-run on next start (at-least-once).
-            log.exception("run=%s failed to execute/record", run_id)
+            # Row stays 'running' (files kept). It is repaired and re-run when the schedule's next
+            # occurrence is due, or at the next start, whichever comes first (at-least-once).
+            log.exception(
+                "run=%s failed to execute/record; will be repaired at the schedule's next "
+                "occurrence or next start",
+                run_id,
+            )

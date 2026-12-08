@@ -1,4 +1,4 @@
-"""Runs one command in its own process group and captures bounded output tails."""
+"""Runs one command in its own process group; output goes to files, only the tail is read."""
 
 from __future__ import annotations
 
@@ -9,9 +9,9 @@ import signal
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from pathlib import Path
 
-DRAIN_GRACE_SECONDS = 2.0
-_READ_CHUNK = 65536
+from .output import tail_file
 
 
 @dataclass(frozen=True)
@@ -39,37 +39,6 @@ class ExecResult:
         return self.status == "succeeded"
 
 
-class TailBuffer:
-    """Keeps only the last `limit` bytes written to it."""
-
-    def __init__(self, limit: int) -> None:
-        self.limit = limit
-        self.truncated = False
-        self._buf = bytearray()
-
-    def feed(self, chunk: bytes) -> None:
-        self._buf += chunk
-        excess = len(self._buf) - self.limit
-        if excess > 0:
-            del self._buf[:excess]
-            self.truncated = True
-
-    def text(self) -> str:
-        data = bytes(self._buf)
-        if self.truncated:
-            # Don't start mid UTF-8 sequence: skip up to 3 continuation bytes.
-            i = 0
-            while i < min(3, len(data)) and (data[i] & 0xC0) == 0x80:
-                i += 1
-            data = data[i:]
-        return data.decode("utf-8", errors="replace")
-
-
-async def _pump(stream: asyncio.StreamReader, buf: TailBuffer) -> None:
-    while chunk := await stream.read(_READ_CHUNK):
-        buf.feed(chunk)
-
-
 def _kill_group(pid: int) -> None:
     # Only called while our child is still un-reaped, so its pid/pgid cannot have been reused.
     with contextlib.suppress(ProcessLookupError, PermissionError):
@@ -79,46 +48,51 @@ def _kill_group(pid: int) -> None:
 async def execute(
     spec: ExecSpec,
     *,
+    stdout_path: Path,
+    stderr_path: Path,
     output_limit: int,
     on_start: Callable[[int], Awaitable[None]] | None = None,
 ) -> ExecResult:
-    """Run `spec.command` via /bin/sh -c. Cancellation kills the process group and re-raises."""
-    out, err = TailBuffer(output_limit), TailBuffer(output_limit)
+    """Run `spec.command` via /bin/sh -c, writing output to the given files (created/truncated).
+
+    The files are left in place for the caller. Cancellation kills the process group and re-raises.
+    """
     t0 = time.monotonic()
 
     def elapsed_ms() -> int:
         return int((time.monotonic() - t0) * 1000)
 
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            "/bin/sh",
-            "-c",
-            spec.command,
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            cwd=spec.cwd,
-            env={**os.environ, **(spec.env or {})},
-            start_new_session=True,  # own process group, so timeout/cancel kills descendants too
-        )
-    except OSError as exc:
+    def result(status: str, exit_code: int | None, pid: int | None, reason: str | None):
+        out, err = tail_file(stdout_path, output_limit), tail_file(stderr_path, output_limit)
         return ExecResult(
-            status="failed",
-            exit_code=None,
+            status=status,
+            exit_code=exit_code,
             duration_ms=elapsed_ms(),
-            pid=None,
-            stdout="",
-            stderr="",
-            stdout_truncated=False,
-            stderr_truncated=False,
-            reason=f"spawn failed: {exc}",
+            pid=pid,
+            stdout=out.text,
+            stderr=err.text,
+            stdout_truncated=out.truncated,
+            stderr_truncated=err.truncated,
+            reason=reason,
         )
 
-    assert proc.stdout is not None and proc.stderr is not None
-    readers = [
-        asyncio.create_task(_pump(proc.stdout, out)),
-        asyncio.create_task(_pump(proc.stderr, err)),
-    ]
+    with stdout_path.open("wb") as out_f, stderr_path.open("wb") as err_f:
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "/bin/sh",
+                "-c",
+                spec.command,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=out_f,
+                stderr=err_f,
+                cwd=spec.cwd,
+                env={**os.environ, **(spec.env or {})},
+                start_new_session=True,  # own process group: timeout/cancel kills descendants
+            )
+        except OSError as exc:
+            return result("failed", None, None, f"spawn failed: {exc}")
+    # The child holds its own copies of the file descriptors; ours are closed.
+
     timed_out = False
     try:
         if on_start is not None:
@@ -136,38 +110,15 @@ async def execute(
             _kill_group(proc.pid)
             with contextlib.suppress(BaseException):
                 await asyncio.wait_for(proc.wait(), 5)
-        for r in readers:
-            r.cancel()
         raise
 
-    _, pending = await asyncio.wait(readers, timeout=DRAIN_GRACE_SECONDS)
-    for r in pending:
-        r.cancel()
-
     rc = proc.returncode
-    reason: str | None = None
     if timed_out:
-        status, exit_code = "timed_out", None
-        reason = f"timed out after {spec.timeout_seconds}s; process group killed"
-    elif rc == 0:
-        status, exit_code = "succeeded", 0
-    elif rc is not None and rc < 0:
-        status, exit_code = "failed", None
-        reason = f"killed by signal {-rc}"
-    else:
-        status, exit_code = "failed", rc
-    if pending:
-        note = "output pipe held open by a background process; output may be incomplete"
-        reason = f"{reason}; {note}" if reason else note
-
-    return ExecResult(
-        status=status,
-        exit_code=exit_code,
-        duration_ms=elapsed_ms(),
-        pid=proc.pid,
-        stdout=out.text(),
-        stderr=err.text(),
-        stdout_truncated=out.truncated,
-        stderr_truncated=err.truncated,
-        reason=reason,
-    )
+        return result(
+            "timed_out", None, proc.pid, f"timed out after {spec.timeout_seconds}s; group killed"
+        )
+    if rc == 0:
+        return result("succeeded", 0, proc.pid, None)
+    if rc is not None and rc < 0:
+        return result("failed", None, proc.pid, f"killed by signal {-rc}")
+    return result("failed", rc, proc.pid, None)

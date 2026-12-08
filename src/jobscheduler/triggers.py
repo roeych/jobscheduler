@@ -3,11 +3,18 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from croniter import croniter
+from croniter import CroniterBadDateError, croniter
 
 
 def validate_cron(expr: str) -> bool:
-    return croniter.is_valid(expr) and (expr.startswith("@") or len(expr.split()) == 5)
+    """Syntactically valid 5-field (or @alias) cron that actually fires (rejects e.g. Feb 31)."""
+    if not (croniter.is_valid(expr) and (expr.startswith("@") or len(expr.split()) == 5)):
+        return False
+    try:
+        croniter(expr, datetime.now(UTC)).get_next(datetime)
+    except CroniterBadDateError:
+        return False
+    return True
 
 
 def validate_timezone(name: str) -> bool:

@@ -75,7 +75,7 @@ async def test_overlap_is_skipped_and_recorded(client, app, clock):
     await sched.wait_idle()
     rows = await runs(app, s["id"])
     assert [r.status for r in rows] == ["succeeded", "skipped"]
-    assert rows[1].reason == "previous run still running"
+    assert rows[1].reason == f"previous run {rows[0].id} still running"
 
 
 async def test_paused_schedule_is_not_claimed(client, app, clock):
@@ -228,3 +228,98 @@ async def test_second_instance_refused(tmp_path):
     third = create_app(settings, start_scheduler=False)
     async with third.router.lifespan_context(third):
         pass
+
+
+async def test_running_run_shows_live_tail_from_file(client, app, clock):
+    s = await make(client, command="echo partial; sleep 1.5; echo rest")
+    clock.advance(seconds=60)
+    [run_id] = await app.state.scheduler.tick()
+    await asyncio.sleep(0.5)
+    live = (await client.get(f"/schedules/{s['id']}/runs/{run_id}")).json()
+    assert live["status"] == "running" and live["stdout"] == "partial\n"
+    await app.state.scheduler.wait_idle()
+    done = (await client.get(f"/schedules/{s['id']}/runs/{run_id}")).json()
+    assert done["status"] == "succeeded" and done["stdout"] == "partial\nrest\n"
+    assert list(app.state.scheduler._output.dir.iterdir()) == []  # files removed once stored
+
+
+async def test_stuck_run_is_repaired_at_next_occurrence(client, app, clock, caplog):
+    s = await make(client, command="echo out-$RANDOM")
+    sched = app.state.scheduler
+    real_update = sched._update_running
+
+    async def fail_final_record(run_id, **values):
+        if "status" in values:  # the result write
+            raise RuntimeError("db is down")
+        await real_update(run_id, **values)
+
+    sched._update_running = fail_final_record
+    clock.advance(seconds=60)
+    [stuck_id] = await sched.tick()
+    await sched.wait_idle()
+    assert "failed to execute/record" in caplog.text  # it is logged
+    [stuck] = await runs(app, s["id"])
+    assert stuck.status == "running"  # stuck: the result never made it to the DB
+
+    sched._update_running = real_update  # DB is back
+    clock.advance(seconds=60)
+    [current_id] = await sched.tick()  # next occurrence closes the stuck row and runs itself
+    await sched.wait_idle()
+    assert "closing stuck run" in caplog.text
+    first, current = await runs(app, s["id"])
+    assert first.id == stuck_id and first.status == "interrupted" and first.success is False
+    assert first.reason == "result was not recorded; closed at next occurrence, not re-run"
+    assert first.stdout.startswith("out-")  # output recovered from its file
+    assert current.id == current_id and current.status == "succeeded"
+    assert (current.attempt, current.due_at) == (1, datetime(2026, 1, 1, 12, 2, tzinfo=UTC))
+    assert list(sched._output.dir.iterdir()) == []  # stuck run's files cleaned up
+
+
+async def test_long_run_skips_late_occurrence_and_keeps_late_note(client, app, clock):
+    s = await make(client, command="sleep 2")
+    sched = app.state.scheduler
+    clock.advance(seconds=60)
+    [long_id] = await sched.tick()
+    clock.advance(seconds=3 * 60)  # 12:02, 12:03, 12:04 due while the long run is going
+    assert await sched.tick() == []
+    await sched.wait_idle()
+    rows = await runs(app, s["id"])
+    assert [r.status for r in rows] == ["succeeded", "missed", "missed", "skipped"]
+    assert (
+        rows[-1].reason
+        == f"previous run {long_id} still running; late: 2 earlier occurrence(s) missed"
+    )
+
+
+async def test_bad_schedule_is_logged_and_does_not_block_others(client, app, clock, caplog):
+    good = await make(client, name="good")
+    bad = await make(client, name="bad", interval_seconds=None, cron="* * * * *")
+    async with app.state.sessions() as session:  # simulate a cron that stopped resolving
+        from jobscheduler.models import Schedule
+
+        row = await session.get(Schedule, bad["id"])
+        row.cron = "0 0 31 2 *"
+        await session.commit()
+    clock.advance(seconds=60)
+    assert len(await app.state.scheduler.tick()) == 1  # the good one still runs
+    await app.state.scheduler.wait_idle()
+    assert "name='bad': cannot compute due times; auto-paused" in caplog.text
+    assert [r.status for r in await runs(app, good["id"])] == ["succeeded"]
+    assert await runs(app, bad["id"]) == []  # nothing half-written for the bad one
+    got = (await client.get(f"/schedules/{bad['id']}")).json()
+    assert got["state"] == "paused" and got["next_due_at"] is None  # visible, no spin
+    assert got["paused_reason"].startswith("auto-paused: cannot compute due times")
+    clock.advance(seconds=60)
+    assert len(await app.state.scheduler.tick()) == 1  # only the good one, bad stays paused
+    await app.state.scheduler.wait_idle()
+    r = await client.post(f"/schedules/{bad['id']}/resume")  # still broken -> refused
+    assert r.status_code == 422 and "cannot resume" in r.json()["error"]["message"]
+    fixed = {"name": "bad", "cron": "* * * * *", "command": "echo hello"}
+    doc = {"version": 1, "schedules": [fixed]}
+    assert (await client.post("/schedules/import?on_conflict=replace", json=doc)).status_code == 200
+    got = (await client.get(f"/schedules/{bad['id']}")).json()
+    assert got["state"] == "active" and got["paused_reason"] is None  # fixed via replace
+    # a bad stored schedule must not break reads for everyone
+    assert (await client.get("/schedules")).status_code == 200
+    exported = (await client.get("/schedules/export")).json()["schedules"]
+    assert {e["name"] for e in exported} == {"good", "bad"}

@@ -13,9 +13,11 @@ from .config import Settings
 from .db import create_engine, create_sessionmaker, init_db
 from .errors import AppError
 from .instance_lock import InstanceLock, lock_path_for
+from .output import OutputStore
 from .scheduler import Scheduler
 from .schemas import (
     ExportDoc,
+    ExportOut,
     ImportResult,
     RunOut,
     RunPage,
@@ -37,8 +39,8 @@ def _svc(request: Request) -> ScheduleService:
 # NOTE: /schedules/export and /schedules/import are declared before /schedules/{id}.
 
 
-@router.get("/schedules/export", response_model=ExportDoc)
-async def export_schedules(request: Request) -> ExportDoc:
+@router.get("/schedules/export", response_model=ExportOut)
+async def export_schedules(request: Request) -> ExportOut:
     return await _svc(request).export()
 
 
@@ -124,8 +126,9 @@ def create_app(
         app.state.engine = engine
         app.state.sessions = sessions
         app.state.settings = settings
-        service = ScheduleService(sessions, clock)
-        scheduler = Scheduler(sessions, service, settings, clock)
+        output = OutputStore(settings.resolved_output_dir(), settings.output_limit_bytes)
+        service = ScheduleService(sessions, clock, output)
+        scheduler = Scheduler(sessions, service, settings, clock, output)
         app.state.service = service
         app.state.scheduler = scheduler
         if start_scheduler:
