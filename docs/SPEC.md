@@ -1,0 +1,242 @@
+# JobScheduler — Final Specification (v1)
+
+Status: agreed in discussion; basis for design and build plan.
+Budget: working code in ~3–4 hours, so every decision favours the smallest correct option.
+
+## 1. Purpose
+
+An HTTP API plus an in-process scheduler that runs registered commands when due, and keeps a durable,
+queryable record proving each run happened (when due, when started, how long, exit code, outcome).
+
+## 2. Delivery guarantee: AT-LEAST-ONCE
+
+**Statement.** For every occurrence (schedule, due_at) that the service is running to observe, the command is
+started at least once. It is started more than once only when a previous attempt was *interrupted by a service
+crash/kill*, and that duplicate is never silent: it is recorded as a separate attempt.
+
+**Why this is justifiable.** The run row is committed to the DB (status `running`) *before* the process is
+spawned, in the same transaction that advances the schedule's `next_due_at`. Therefore:
+- Crash before commit: nothing was started, `next_due_at` unchanged, occurrence is picked up again. Run count 1.
+- Crash after commit, before/during execution: a `running` row with no live owner exists. On startup it is marked
+  `interrupted` and a new attempt (`attempt+1`) for the same `due_at` is created and run. Command ran 0..2 times
+  physically (possibly partially), but always ends with one completed attempt.
+- Crash after process finished but before result was saved: indistinguishable from the above, so re-run. This is
+  the inherent price of at-least-once; **commands should be idempotent.** Documented in README.
+
+**What we do NOT guarantee**
+- Exactly-once. Not achievable for arbitrary shell commands (side effects are outside our transaction).
+- Execution on time during downtime (see misfire policy, §6).
+- Multi-instance safety (out of scope; single instance assumed, enforced with a lock file/DB lock, see §10).
+
+**Bound on duplicates.** `max_attempts` per occurrence = 3 (crash recoveries only). A command that keeps killing
+the service ends as `interrupted` with no further attempt, so a poison job cannot crash-loop forever.
+A normal failure (non-zero exit) is **not** retried; the next occurrence simply runs on schedule.
+
+## 3. Stack and decisions
+
+| Area | Decision |
+|---|---|
+| Language | Python 3.12, asyncio throughout |
+| HTTP | FastAPI + uvicorn (Pydantic v2 validation, OpenAPI for free) |
+| DB | SQLite via SQLAlchemy 2.0 async + aiosqlite; WAL, `synchronous=FULL`, file on a docker volume. Postgres is a URL change (no SQLite-only SQL in the repo layer) |
+| Migrations | None for v1: `create_all` at startup. Noted as follow-up (Alembic) |
+| Cron parsing | `croniter` (parser explicitly out of scope). 5-field cron, evaluated in the schedule's IANA timezone via `zoneinfo` |
+| Process execution | `asyncio.create_subprocess_exec("/bin/sh", "-c", command)` in its own session (`start_new_session=True`) |
+| Tests | pytest + pytest-asyncio + httpx; one real kill-and-restart test (§9) |
+| Tooling | uv, ruff check, ruff format |
+| New deps (justify) | fastapi, uvicorn, sqlalchemy[asyncio], aiosqlite, croniter, pytest-asyncio, httpx. No others |
+| Packaging | Single package `src/jobscheduler/`, `tests/`, `Dockerfile`, `docker-compose.yml` |
+
+## 4. Domain model
+
+### Schedule
+| Field | Notes |
+|---|---|
+| `id` | UUID string |
+| `name` | unique, 1–200 chars; the identity used by import/export |
+| `trigger` | exactly one of `cron` (5-field string) or `interval_seconds` (int ≥ 1) |
+| `timezone` | IANA name, default `UTC`; validated against `zoneinfo` |
+| `command` | string, executed by `/bin/sh -c`; non-empty |
+| `env` | optional `{str: str}`; merged over the service's environment |
+| `cwd` | optional absolute path; must exist at run time, otherwise the run fails (exit code `null`, status `failed`) |
+| `timeout_seconds` | optional, default 3600; on expiry the process group is killed, status `timed_out` (counts as failure) |
+| `state` | `active` \| `paused` |
+| `next_due_at` | UTC, null while paused |
+| `created_at`, `updated_at` | UTC |
+
+### Run (one row per attempt)
+| Field | Notes |
+|---|---|
+| `id` | autoincrement integer (monotonic; used for pagination cursor) |
+| `schedule_id` | FK, ON DELETE CASCADE |
+| `due_at` | UTC occurrence this run is for |
+| `attempt` | 1..3 |
+| `status` | `running` \| `succeeded` \| `failed` \| `timed_out` \| `interrupted` \| `skipped` \| `missed` |
+| `success` | bool or null while running. True only for exit code 0 |
+| `started_at`, `finished_at` | UTC; null for `skipped`/`missed` |
+| `duration_ms` | integer |
+| `exit_code` | int or null (null if killed by signal, spawn failure, timeout, interrupted) |
+| `pid` | informational only (diagnostics); never used to signal processes |
+| `stdout`, `stderr` | captured output, text (UTF-8, `errors=replace`), only the **tail** is kept, each capped at 8 KiB (8192 bytes, `OUTPUT_LIMIT_BYTES`, under the 10 KB limit); when earlier output was dropped, `*_truncated=true`. Memory-bounded: the executor keeps a rolling buffer, never the full output. Flushed to the DB when the run finishes (so lost if the service is killed mid-run) |
+| `stdout_truncated`, `stderr_truncated` | bool |
+| `reason` | short text for `skipped`/`missed`/`interrupted`/spawn errors |
+
+Unique constraint: `(schedule_id, due_at, attempt)`. This is the DB-level guard that the same attempt cannot be
+created twice.
+
+## 5. API (JSON, base `/api/v1`)
+
+| Method & path | Behaviour |
+|---|---|
+| `POST /schedules` | Create. 201 + schedule. 409 on duplicate name, 422 on invalid cron/tz/trigger |
+| `GET /schedules` | List, paginated (`limit` ≤ 200 default 50, `cursor`), ordered by name |
+| `GET /schedules/{id}` | Read, 404 if missing |
+| `PATCH /schedules/{id}` | Update fields (recomputes `next_due_at` if trigger/timezone changed). *Optional; included only if time allows* |
+| `POST /schedules/{id}/pause` | Idempotent. Sets `paused`, clears `next_due_at`. A run already in flight is **not** killed |
+| `POST /schedules/{id}/resume` | Idempotent. Sets `active`, `next_due_at` = next occurrence **after now** (paused time is never back-filled) |
+| `DELETE /schedules/{id}` | 204. Cascades history. In-flight process is killed |
+| `GET /schedules/{id}/runs` | History, **newest first**, keyset pagination: `?limit=50&cursor=<opaque>`; response `{items, next_cursor}`. Optional `status` filter. Items include the tails (small enough) |
+| `GET /schedules/{id}/runs/{run_id}` | One run including captured `stdout`/`stderr` tails and truncation flags |
+| `GET /schedules/export` | `{"version":1,"schedules":[...]}` (no ids, no history, no runtime state except `state`) |
+| `POST /schedules/import` | Body = export document. `?on_conflict=fail\|skip\|replace` (default `fail`). All-or-nothing in one transaction. Matches by `name`. Returns `{created, skipped, replaced}` |
+| `GET /healthz` | 200 when DB reachable and scheduler loop alive |
+
+Errors use one shape: `{"error": {"code": "...", "message": "..."}}`.
+Route order note: `/schedules/export` and `/schedules/import` are declared before `/{id}`.
+
+## 6. Scheduling semantics
+
+- **Clock:** all stored times are UTC; cron evaluated in the schedule's timezone. DST: gaps and overlaps follow
+  `croniter` behaviour (skipped hour not run; repeated hour runs once per matching wall time). Documented, not
+  custom-handled. A `Clock` object is injectable for tests.
+- **Interval:** fixed-rate anchored on `created_at` (or the resume instant), i.e. `anchor + k·interval`; no drift.
+- **Loop:** one asyncio task. Sleep until `min(next_due_at)` of active schedules, or until woken by an API change
+  (`asyncio.Event`). No fixed polling beyond a 30 s safety re-check. Timer resolution about 1 s.
+- **Claim (the core invariant).** For each due schedule, in ONE transaction: insert `Run(status=running,
+  attempt=1, started_at=now)` and set `schedule.next_due_at` to the next occurrence. Only after commit is the
+  process spawned. The loop is the sole claimant (single instance), plus the unique constraint as a backstop.
+- **Misfire policy: coalesce.** If more than one occurrence is overdue (downtime, slow loop, resume of a very
+  late schedule), run **one** catch-up for the *latest* overdue `due_at`, flagged late. Earlier overdue
+  occurrences are recorded as `missed` rows (one per skipped occurrence, capped at 100 per catch-up, with the
+  rest summarised in one row's `reason`). `next_due_at` then advances to the first occurrence after now.
+- **Overlap policy: skip and record.** If a run for the same schedule is still `running` when an occurrence is
+  due, no process is started; a `skipped` row (`reason="previous run still running"`) is written and
+  `next_due_at` advances. At most one live process per schedule.
+- **Concurrency cap:** global `MAX_CONCURRENT_RUNS` (default 16) via semaphore. An occurrence waiting for a slot
+  still has its run row created at claim time; `started_at` is set when the process actually starts. (Row status
+  `running` covers both; `started_at` null means waiting. Keeps the claim atomic.)
+- **Outcome:** exit code 0 → `succeeded`, `success=true`. Non-zero → `failed`. Timeout → `timed_out`. Spawn error
+  (bad cwd, missing shell) → `failed`, `exit_code=null`, `reason` set.
+- **Pause during a claim race:** pause/resume/delete take the same per-process asyncio lock as claim, so a claimed
+  occurrence either happened before the pause or doesn't happen.
+
+## 7. Crash recovery (startup sequence)
+
+1. Open DB, `create_all`.
+2. Acquire single-instance lock (§10).
+3. Find all runs with `status='running'`. These are, by construction, abandoned (only one instance exists and
+   it just started).
+4. Mark each `interrupted` (`finished_at=now`, `reason="service restarted"`). **No process is signalled or
+   cleaned up** (decision: in a container the old children die with it; on a host we must never risk killing an
+   unrelated process through a reused PID).
+5. If `attempt < 3`, insert attempt+1 for the same `due_at` as `running` and execute it. Else leave
+   `interrupted` and log an error.
+6. For schedules whose `next_due_at` has passed, normal misfire policy applies.
+7. Start the HTTP server and scheduler loop.
+
+Schedules are plain rows, so they cannot be "lost" by a restart. Durability relies on SQLite `synchronous=FULL` +
+WAL and a docker volume.
+
+**Known residual risk (accepted, documented):** if the service is `kill -9`'d outside a container, the old child
+may keep running while attempt 2 starts, so two copies of the command can briefly overlap. This is a consequence
+of at-least-once plus no orphan cleanup; commands must tolerate it. Output of the interrupted attempt is lost
+(only written at run end).
+
+## 8. Import/export
+
+- Export is deterministic (sorted by name) and round-trips: `import(export())` into an empty DB reproduces
+  all schedules and their `state`.
+- Import validates every entry with the same validators as `POST /schedules` before writing anything.
+- `version` must equal 1, otherwise 422.
+- Imported active schedules get `next_due_at` computed from import time (no back-fill).
+- History is never exported or imported.
+
+## 9. Test strategy
+
+**Mandatory — kill-mid-run test** (`tests/test_crash_recovery.py`, real processes, no mocks of the guarantee):
+1. Start the service as a subprocess (`python -m jobscheduler`) with a temp SQLite file and a short interval
+   schedule created over HTTP. Command appends `start <pid>` to a marker file, sleeps ~5 s, appends `end`.
+2. Wait until the marker file shows `start`, then `SIGKILL` the service process (not the child).
+3. Restart the service on the same DB.
+4. Assert, via the API and the marker file:
+   - the schedule still exists, unchanged;
+   - the first attempt is `interrupted`, attempt 2 for the **same `due_at`** reaches `succeeded` (at-least-once);
+   - the interrupted attempt's output is empty/absent and attempt 2's `stdout`/`stderr` contain what the command
+     printed (proves capture);
+   - the test itself reaps any leftover child at teardown (the service does not).
+   - no `(due_at, attempt)` duplicates; every executed start in the marker file maps to a run row (nothing ran
+     unrecorded);
+   - total starts per `due_at` ≤ 2 (no silent extra runs).
+
+**Supporting tests (fast, in-process with a fake clock), added as time allows, in this priority:**
+1. Claim is atomic: due occurrence produces exactly one run row; concurrent ticks don't duplicate.
+2. Misfire coalescing and overlap skipping produce the specified rows.
+3. Pause/resume semantics (no back-fill).
+4. Pagination newest-first with cursor stability while new runs are inserted.
+5. Export → import round trip; `on_conflict` modes; atomic failure on one bad entry.
+6. Validation: bad cron, bad tz, both/neither trigger.
+
+## 10. Operations
+
+- `docker compose up` builds the image and starts one service on port 8000 with a named volume at `/data`
+  (`DATABASE_URL=sqlite+aiosqlite:////data/scheduler.db`).
+- Single-instance enforcement: exclusive `flock` on `/data/scheduler.lock`; second instance exits with an error.
+- Config via env: `DATABASE_URL`, `MAX_CONCURRENT_RUNS` (16), `DEFAULT_TIMEOUT_SECONDS` (3600),
+  `OUTPUT_LIMIT_BYTES` (8192), `LOG_LEVEL`.
+- Graceful shutdown (SIGTERM): stop claiming, let in-flight runs finish up to a 30 s grace; then kill the
+  children this process itself spawned (we hold their handles) and mark those runs `interrupted`, so the next
+  start re-runs them (still at-least-once).
+- Logging: structured single-line logs for claim, start, finish, recovery.
+- Container runs as non-root; image contains `sh` and common tools only. Binaries a job needs must be installed in
+  the image (documented).
+
+## 11. Security assumptions
+
+- The API executes arbitrary commands by design. **Auth is out of scope for v1**: the API is unauthenticated and
+  compose binds to `127.0.0.1:8000` only. Anyone who can reach the API can run code in the container.
+- `env` values may contain secrets. **Decision:** stored in plaintext and returned in full on read and export
+  (export must be usable for moving between environments). Flagged in README. Captured stdout/stderr may also
+  contain secrets and is readable through the API.
+
+## 12. Explicit assumptions
+
+1. One instance, one host, local disk; no clustering.
+2. Wall-clock is sane (NTP); backward clock jumps may cause one skipped or repeated occurrence.
+3. Commands are idempotent or tolerate being re-run after a crash.
+4. Cron is standard 5-field (no seconds, no `@reboot`); `@hourly`-style aliases accepted if `croniter` supports them.
+5. `due_at` has second precision.
+6. Run history is kept forever (decided); output is capped at 2×8 KiB per run, so growth is
+   dominated by row count. Follow-up: retention.
+7. Schedule names are unique and are the cross-environment identity.
+8. Success is only exit code 0; stderr output never affects status.
+9. No retry on ordinary failure; no backoff; no dependencies between jobs.
+
+## 13. Out of scope
+
+UI, multi-instance/leader election, writing a cron parser, hosting beyond local compose, authN/Z (decided out of scope), metrics endpoint, job output streaming, Alembic migrations, per-user tenancy.
+
+## 14. Build plan (target ≈ 3.5 h)
+
+| # | Step | Est. |
+|---|---|---|
+| 1 | Scaffold (uv, pyproject, ruff, pytest), config, DB engine + models, Clock | 25 min |
+| 2 | Schedule service: validation, next-due computation (cron/interval/tz), CRUD + pause/resume | 35 min |
+| 3 | FastAPI routes, error shape, pagination, export/import | 35 min |
+| 4 | Executor (subprocess, timeout, output capture with cap, process-group kill of own children) | 25 min |
+| 5 | Scheduler loop: claim transaction, misfire, overlap, concurrency cap | 35 min |
+| 6 | Startup recovery + instance lock + graceful shutdown | 20 min |
+| 7 | **Kill-mid-run test** | 30 min |
+| 8 | Dockerfile, compose, README (guarantee, assumptions, idempotency note) | 15 min |
+| 9 | Supporting tests in priority order, ruff, buffer | remaining |
+
+Cut line if behind schedule: drop `PATCH` and the `missed` row capping detail. Never cut: claim-before-spawn, recovery, the kill test.
