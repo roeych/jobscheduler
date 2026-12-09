@@ -172,9 +172,12 @@ class ScheduleService:
             stmt = stmt.where(Run.status == status)
         if cursor:
             try:
-                stmt = stmt.where(Run.id < int(_decode(cursor)))
+                before = int(_decode(cursor))
+                if not 0 < before < 2**63:  # SQLite INTEGER is 64-bit; larger fails at query time
+                    raise ValueError(before)
             except ValueError as exc:
                 raise ValidationFailed("invalid cursor") from exc
+            stmt = stmt.where(Run.id < before)
         async with self._sessions() as session:
             await self._get(session, schedule_id)
             rows = list((await session.scalars(stmt)).all())
