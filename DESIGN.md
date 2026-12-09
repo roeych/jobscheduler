@@ -93,6 +93,14 @@ close any stuck run, write rows, advance `next_due_at`, commit, spawn. A DB erro
 rolls back only that schedule; it stays due, an ERROR is logged, and the loop backs off 1 s instead of
 spinning. See §4.1 for the design this replaced.
 
+**The claim is conditional in the database.** SQLite has no row locks, and `state_lock` only covers
+writers inside this process. So the claim advances the schedule with
+`UPDATE schedules SET next_due_at = :new WHERE id = :id AND state = 'active' AND next_due_at = :seen`
+and abandons the claim (rollback, WARNING) if no row matched. A schedule paused, deleted or claimed by
+any other writer between the read and the write therefore cannot produce a run, with or without the
+lock. This also keeps the claim correct if the database moves to Postgres. A run that was already
+claimed before a pause keeps going (pause doesn't stop in-flight runs); before a delete, it is killed.
+
 ### 3.3 Missed occurrences: coalesce, with a cap
 After downtime, running every missed occurrence would make a licence check that runs every 5 minutes
 fire hundreds of times at once. So one catch-up run for the newest occurrence at or before now, flagged

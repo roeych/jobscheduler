@@ -121,7 +121,9 @@ Route order note: `/schedules/export` and `/schedules/import` are declared befor
 - **Claim (the core invariant), one transaction per schedule.** A tick scans the ids of due schedules, then
   claims each in its own transaction: re-read the schedule (skip if it was paused, deleted or claimed since the
   scan), close any stuck run, write `missed`/`skipped` rows and the `Run(status=running, attempt=1)` row,
-  advance `schedule.next_due_at`, **commit**, then spawn immediately (no `await` between commit and spawn).
+  advance `schedule.next_due_at` with a **conditional update** (`WHERE state='active' AND next_due_at =
+  <value read>`; if no row matches, the claim is rolled back and abandoned), **commit**, then spawn
+  immediately (no `await` between commit and spawn).
   The loop is the sole claimant (single instance), plus the unique constraint as a backstop.
   Why per schedule (decided over one transaction per tick): a DB error claiming one schedule (e.g. at commit)
   rolls back only that schedule, which stays due and is retried next tick (logged at ERROR; the loop backs off

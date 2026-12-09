@@ -1,6 +1,7 @@
 import asyncio
 from datetime import UTC, datetime
 
+import pytest
 from sqlalchemy import select
 
 from jobscheduler.models import Run
@@ -439,3 +440,79 @@ async def test_metrics_endpoint(client, app, clock):
     ):
         assert line in body.splitlines(), line
     assert "# TYPE jobscheduler_start_delay_seconds histogram" in body
+
+
+async def test_pause_between_scan_and_claim_is_honoured(client, app, clock):
+    """In-process path: the API pauses after tick() scanned the schedule as due."""
+    s = await make(client)
+    sched = app.state.scheduler
+    real_claim = sched._claim
+
+    async def pause_then_claim(schedule_id):
+        await client.post(f"/schedules/{schedule_id}/pause")  # takes state_lock, commits
+        return await real_claim(schedule_id)
+
+    sched._claim = pause_then_claim
+    clock.advance(seconds=60)
+    assert await sched.tick() == []
+    assert await runs(app, s["id"]) == []
+    assert (await client.get(f"/schedules/{s['id']}")).json()["state"] == "paused"
+
+
+def _paused(sid):
+    from sqlalchemy import update as sql_update
+
+    from jobscheduler.models import Schedule
+
+    return sql_update(Schedule).where(Schedule.id == sid).values(state="paused", next_due_at=None)
+
+
+def _deleted(sid):
+    from sqlalchemy import delete as sql_delete
+
+    from jobscheduler.models import Schedule
+
+    return sql_delete(Schedule).where(Schedule.id == sid)
+
+
+def _claimed_elsewhere(sid):
+    from sqlalchemy import update as sql_update
+
+    from jobscheduler.models import Schedule
+
+    later = datetime(2026, 1, 1, 13, 0, tzinfo=UTC)
+    return sql_update(Schedule).where(Schedule.id == sid).values(next_due_at=later)
+
+
+@pytest.mark.parametrize("change", [_paused, _deleted, _claimed_elsewhere])
+async def test_claim_is_conditional_in_the_database(
+    client, app, clock, caplog, monkeypatch, change
+):
+    """Another writer (no app lock, own connection) changes the schedule after _claim has read it
+    as active and due, but before _claim writes. The database must refuse the claim."""
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    from jobscheduler.models import Schedule
+
+    s = await make(client)
+    real_get = AsyncSession.get
+    fired = False
+
+    async def get_then_change(self, entity, ident, *args, **kwargs):
+        nonlocal fired
+        row = await real_get(self, entity, ident, *args, **kwargs)
+        if entity is Schedule and ident == s["id"] and not fired:
+            fired = True
+            async with app.state.sessions() as other:
+                await other.execute(change(s["id"]))
+                await other.commit()
+        return row
+
+    monkeypatch.setattr(AsyncSession, "get", get_then_change)
+    clock.advance(seconds=60)
+    spawned = await app.state.scheduler.tick()
+    await app.state.scheduler.wait_idle()
+
+    assert fired  # the change really landed between the read and the write
+    assert spawned == []
+    assert await runs(app, s["id"]) == []  # nothing claimed, nothing half-written

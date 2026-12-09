@@ -279,6 +279,7 @@ class Scheduler:
                 or row.next_due_at > now
             ):
                 return None  # deleted, paused or already claimed since the scan
+            seen_due_at = row.next_due_at  # what the conditional claim below compares against
 
             busy_run_id: int | None = None
             repaired: list[int] = []
@@ -329,6 +330,29 @@ class Scheduler:
                 self.metrics.inc("jobscheduler_schedules_auto_paused_total")
                 return None
 
+            # The conditional claim: advance next_due_at only if the schedule is still active and
+            # still at the due time we read. state_lock already serialises this process's writers;
+            # this makes the database itself refuse a claim on a schedule that was paused,
+            # deleted or claimed by any other writer in between (no row locks in SQLite).
+            advanced = await session.execute(
+                update(Schedule)
+                .where(
+                    Schedule.id == schedule_id,
+                    Schedule.state == "active",
+                    Schedule.next_due_at == seen_due_at,
+                )
+                .values(next_due_at=next_due_at)
+                .execution_options(synchronize_session=False)
+            )
+            if advanced.rowcount != 1:
+                await session.rollback()
+                log.warning(
+                    "schedule=%s changed since it was read (paused, deleted or claimed); "
+                    "claim abandoned",
+                    schedule_id,
+                )
+                return None
+
             for i, d in enumerate(missed):
                 reason = f"missed; coalesced into the occurrence due {latest.isoformat()}"
                 if i == len(missed) - 1 and total > len(missed):
@@ -364,7 +388,6 @@ class Scheduler:
                     claimed_at=now,
                 )
                 session.add(claimed)
-            row.next_due_at = next_due_at
             spec = self._spec(row)
             await session.commit()  # <-- the claim. Nothing has been spawned yet.
 
