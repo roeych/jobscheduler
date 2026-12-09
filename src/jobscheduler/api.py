@@ -6,15 +6,14 @@ from typing import Annotated
 from fastapi import APIRouter, FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, PlainTextResponse
-from sqlalchemy import func, select, text
 
 from .clock import Clock
 from .config import Settings
 from .db import create_engine, create_sessionmaker, init_db
 from .errors import AppError
 from .instance_lock import InstanceLock, lock_path_for
-from .models import Schedule
 from .output import OutputStore
+from .repository import Store
 from .scheduler import Scheduler
 from .schemas import (
     ExportDoc,
@@ -125,11 +124,13 @@ def create_app(
         await init_db(engine)
         sessions = create_sessionmaker(engine)
         app.state.engine = engine
-        app.state.sessions = sessions
+        app.state.sessions = sessions  # tests only: fixtures that seed rows directly
         app.state.settings = settings
+        store = Store(engine, sessions)
+        app.state.store = store
         output = OutputStore(settings.resolved_output_dir(), settings.output_limit_bytes)
-        service = ScheduleService(sessions, clock, output)
-        scheduler = Scheduler(sessions, service, settings, clock, output)
+        service = ScheduleService(store, clock, output)
+        scheduler = Scheduler(store, service, settings, clock, output)
         app.state.service = service
         app.state.scheduler = scheduler
         if start_scheduler:
@@ -148,8 +149,7 @@ def create_app(
 
     @app.get("/healthz")
     async def healthz(request: Request):
-        async with request.app.state.engine.connect() as conn:
-            await conn.execute(text("SELECT 1"))
+        await request.app.state.store.ping()
         if start_scheduler and not request.app.state.scheduler.alive:
             return _error(503, "scheduler_down", "scheduler loop is not running")
         return {"status": "ok"}
@@ -158,11 +158,8 @@ def create_app(
     async def metrics(request: Request) -> PlainTextResponse:
         """Prometheus text format."""
         scheduler: Scheduler = request.app.state.scheduler
-        async with request.app.state.sessions() as session:
-            rows = await session.execute(
-                select(Schedule.state, func.count()).group_by(Schedule.state)
-            )
-            by_state = {state: count for state, count in rows}
+        async with request.app.state.store() as repo:
+            by_state = await repo.schedules.count_by_state()
         gauges = [
             (
                 "jobscheduler_scheduler_up",
