@@ -42,12 +42,14 @@ Only after the commit is the process spawned, with no `await` in between. Then, 
 | Crash happens | State after restart | What recovery does | Executions of that occurrence |
 |---|---|---|---|
 | before the commit | no row, `next_due_at` not advanced | nothing; the occurrence is still due and is claimed normally | 1 |
-| after commit, before or during the process | row `running` | marks it `interrupted`, claims attempt 2 for the same `due_at`, runs it | 1 or 2 (the first may be partial) |
-| after the process exits, before its result is saved | row `running` | same as above | 2 |
+| after commit, before the process starts | row `running`, no status file | marks it `interrupted`, claims attempt 2 for the same `due_at`, runs it | 1 |
+| during the process, and the process died too (container) | row `running`, status file `start` only, lock free | same as above | 1 or 2 (the first may be partial) |
+| during the process, and the process survived (host) | row `running`, lock held | **adopts** it: waits for it, records its result | 1 |
+| after the process exits, before its result is saved | row `running`, status file has `exit <code>` | records that result | 1 |
 
-At startup every `running` row is, by construction, abandoned: the instance lock means only one process
-can use the database, and recovery runs before the loop starts. So recovery needs no heartbeat and no
-guessing.
+At startup every `running` row was left by the previous instance: the instance lock means only one
+process can use the database, and recovery runs before the loop starts. What became of its job is read
+from the job's **status file**, not guessed (§3.4).
 
 **Why at-least-once and not at-most-once.** The brief says "we care that it ran". At-most-once would
 mean a crash mid-run silently loses that night's test suite. At-least-once costs a possible duplicate,
@@ -58,20 +60,30 @@ offer for arbitrary shell commands: their side effects are outside our transacti
 
 - **Occurrences during downtime are not each run.** They are coalesced: one late run for the newest
   overdue occurrence, the rest recorded as `missed` (see §3.3). The guarantee covers claimed occurrences.
-- **A run whose result can't be saved while the service stays up is not re-run.** It is closed as
-  `interrupted` when that schedule's next occurrence comes due, and that occurrence runs instead (§3.5).
-  This is the one place the guarantee is deliberately weakened.
-- **Overlap after a hard kill outside a container.** Recovery never signals old processes (§3.4), so the
-  attempt-1 child can still be running while attempt 2 starts.
+- **A run whose result can't be saved while the service stays up is not re-run.** It is closed when
+  that schedule's next occurrence comes due (with its real result if the status file has one, else
+  `interrupted`), and that occurrence runs instead (§3.5). This is the one place the guarantee is
+  deliberately weakened.
+- **A job killed after its side effects but before writing its exit line is re-run.** That window is
+  tiny but real (e.g. the container stops right as the command ends). Jobs get `JOB_RUN_KEY` (the same
+  for every attempt of an occurrence) to de-duplicate on.
 - **Ordinary failures are not retried.** A non-zero exit is a recorded failure, not an interruption.
 
 **How it is proven.** `tests/test_crash_recovery.py` starts the real service (`python -m jobscheduler`)
 on a temp database, waits until a job has visibly started (it writes to a marker file), `SIGKILL`s the
-service, restarts it on the same database, and checks the job's own side effects against the history:
-attempt 1 `interrupted`, attempt 2 for the same `due_at` `succeeded` with its output captured, exactly
-two `start` lines in the marker, both matching recorded run pids, and no other occurrence executed. It
-passed in repeated runs, and the same scenario was run by hand against the Docker image (`docker kill -s
-KILL` then `docker start`).
+service, restarts it on the same database, and checks the job's own side effects against the history.
+It runs twice:
+
+- **container**: the job's process group is killed with the service (what a container stop does).
+  Attempt 1 `interrupted` with its pre-crash output, attempt 2 for the same `due_at` `succeeded` with its
+  output captured, exactly two `start` lines in the marker matching the recorded pids, with
+  `JOB_ATTEMPT` 1 and 2 and the same `JOB_RUN_KEY`;
+- **host**: the job survives. It is adopted and recorded `succeeded` as attempt 1, with the output it
+  printed after the restart, and the marker shows one start.
+
+Both check that no other occurrence executed. The suite passes on macOS and in a Linux container
+(`python:3.12-slim`, where `/bin/sh` is dash). The container scenario was also run by hand against the
+Docker image earlier (`docker kill -s KILL` then `docker start`).
 
 What the kill test does **not** cover: it pauses the schedule just before the kill so the history is
 about one occurrence (pausing does not touch the in-flight run, and recovery still re-runs a claimed
@@ -110,17 +122,37 @@ newest occurrence directly (`get_prev`) and walk forward at most 100 steps, so a
 every-minute cron costs about 100 steps, not about 43,000; beyond the cap the count is a lower bound
 (`>=101`).
 
-### 3.4 Recovery never kills old processes
-An earlier draft killed leftover children by pid on restart. Dropped: in a container the children die
-with the container anyway, and on a host a pid can be reused by an unrelated process. The accepted cost
-is the overlap described in §2. The service does kill its *own* children while it still holds their
-handles: on timeout, on schedule delete, and after the shutdown grace period.
+### 3.4 Each job leaves a status file and holds its lock
+The question recovery has to answer is "what happened to this job?", and a pid can't answer it (it may
+have been reused). So each attempt gets `<OUTPUT_DIR>/<schedule_id>-<due UTC>-<attempt>.status`. The
+`/bin/sh` that runs the command anyway writes `start <local time> <pgid>` before it and `exit <code>`
+after it (the command runs in a subshell so its own `exit` can't skip the line). No extra process or
+interpreter per job.
+
+Before spawning, the service takes an `flock` on that file and passes the descriptor to the job, then
+closes its own copy. The lock is held exactly as long as any process of the job is alive, and the kernel
+drops it however they die. That gives recovery four cases: exit line (record it), lock held (adopt),
+`start` only with the lock free (died: re-run), nothing (never started: re-run).
+
+**Adoption** exists because the service may also run on a plain host, where jobs outlive it. An adopted
+job is watched like an in-flight one (the schedule is busy; delete stops it) until its lock is released.
+Its timeout still applies, from its `start` line. At the deadline its process group is killed only if
+proven to be the job's: lock still held, and on Linux `/proc` shows a member of that group holding the
+status file. A held lock means the group still has members, and a group id isn't reused while it has
+members. Without `/proc` (macOS) the run is closed `timed_out` without a kill.
+
+We still never kill by pid alone. The service kills its *own* children while it holds their handles:
+on timeout and on schedule delete. Graceful shutdown no longer kills them (§3.11).
+
+In the container (`init: true`), the service's death stops the container and every job with it, so
+nothing is ever adopted there; the status file then just separates "finished, result unsaved" from
+"died".
 
 ### 3.5 Stuck runs: close and continue
 If saving a run's result fails while the service keeps running, the row stays `running` (logged at
 ERROR). A `running` row with no task in this process can only be that, so the schedule's next claim
-closes it as `interrupted` (with whatever output its files hold), logs a WARNING, and runs the current
-occurrence normally. We considered re-running the stuck occurrence and skipping the current one, which
+closes it (with the result from its status file if there is one, else `interrupted`; with whatever
+output its files hold), logs a WARNING, and runs the current occurrence normally. We considered re-running the stuck occurrence and skipping the current one, which
 keeps at-least-once intact, and chose not to: the stuck process was started, and running the same
 command now beats queuing the current occurrence behind a retry. If the service restarts first,
 startup recovery does re-run it.
@@ -160,8 +192,12 @@ because deleting a schedule cascades its runs and would make counters go down.
 - **Interval schedules are fixed-rate**, anchored at creation or resume (`anchor + k·interval`), so they
   don't drift. Resume never back-fills the paused time.
 - **Timeouts** kill the whole process group (the command runs in its own session) and count as failure.
-- **Graceful shutdown (SIGTERM):** stop claiming, give in-flight runs 30 s, then kill them and leave
-  their rows `running`, so the next start treats them exactly like a crash: one code path.
+- **Graceful shutdown (SIGTERM):** stop claiming, give in-flight runs 30 s to finish and record, then
+  leave the rest running with rows `running`, so the next start treats them exactly like a crash (one
+  code path): adopted on a host, re-run in a container (whose stop kills them).
+- **The executor waits on the child in a thread** (`subprocess.Popen` + a daemon thread), not with
+  asyncio's subprocess API, because asyncio kills a child when its transport is closed, which would
+  defeat leaving jobs running on shutdown.
 
 ## 4. Two designs we dropped
 
@@ -194,7 +230,11 @@ on disk while it runs (§6).
 
 ### Also considered and not taken
 - **At-most-once** (mark in-flight runs `interrupted`, never re-run): contradicts "we care that it ran".
-- **Killing orphaned children by pid on restart** (§3.4).
+- **Killing orphaned children by pid on restart**: a pid can be reused. Replaced by the lock (§3.4).
+- **A Python wrapper process per job** to write the status file: an interpreter per job for two lines
+  the job's own shell can write.
+- **Making jobs die with the service on a host** (parent-death signal): not inherited by the job's own
+  children, so the real command would survive anyway; that is the runtime's job (container or systemd).
 - **Re-running a stuck occurrence at the next due time** (§3.5).
 - **Retrying a broken schedule every 60 s** instead of pausing it (§3.7).
 - **Keeping the first 256 KiB of output** (the head): the end of the output is where failures are.
@@ -203,7 +243,9 @@ on disk while it runs (§6).
 
 | Assumption | Where it shows |
 |---|---|
-| Commands are idempotent, or tolerate running twice after a crash | the guarantee itself |
+| Commands are idempotent, or tolerate running twice after a crash (they get `JOB_RUN_KEY`, `JOB_ATTEMPT`) | the guarantee itself |
+| Production runs in a container, where the service's death kills every job; a plain Linux host also works (jobs are adopted) | `docker-compose.yml` (`init: true`), §3.4 |
+| Jobs don't touch their own status file (they aren't told its path) | recovery |
 | Commands run via `/bin/sh -c`; binaries they need are installed in the image | `executor.py`, `Dockerfile` |
 | A failed run is not retried; the next occurrence runs on schedule | not built (see README) |
 | One instance, local disk; no clustering | instance lock |
@@ -227,6 +269,11 @@ on disk while it runs (§6).
 - A stuck run on a paused schedule, or one with a long period, stays `running` until its next due time or
   a restart.
 - A claim that keeps failing at commit logs an ERROR about once a second, uncapped.
+- A job that leaves a background process holding its lock (`cmd &`) keeps an adopted run `running` until
+  that process exits or the timeout. A process that left the job's group (`setsid`) but kept the lock
+  can outlive the group; on Linux the `/proc` check prevents a wrong kill, elsewhere nothing is killed.
+- Adopted jobs don't take a concurrency slot, so right after a restart up to 16 new runs can start
+  beside them.
 - No migrations: any schema change needs Alembic before this has real data.
 - `/metrics` queries the database on every scrape; if the database is down, the scrape returns 500.
 
@@ -245,6 +292,7 @@ against the hard paths and from reviewing the code line by line.
 | `now` was read before waiting for `state_lock`, so a claim behind a slow import used a stale time | reviewing `tick()` | read it after the lock is held |
 | The kill test asserted the interrupted attempt's exact output, which races with the still-running orphan child | reviewing the test | assert the deterministic prefix only |
 | The spec claimed a DST-gap time is skipped; `croniter` actually runs it after the gap | probing `croniter` | spec corrected |
+| A finished job whose result wasn't saved was re-run anyway; on a host, a still-running job was re-run beside itself | discussing run keys | status file + lock; adopt or record instead of re-running (§3.4) |
 
 ## 8. How the decisions were reached
 

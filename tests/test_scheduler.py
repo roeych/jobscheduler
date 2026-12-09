@@ -196,7 +196,7 @@ async def test_recover_reruns_interrupted_occurrence(client, app):
     await app.state.scheduler.wait_idle()
     first, second = await runs(app, s["id"])
     assert (first.status, first.attempt, first.success) == ("interrupted", 1, False)
-    assert first.reason == "service stopped while running"
+    assert first.reason == "service stopped before the command started"  # no status file
     assert (second.status, second.attempt, second.due_at) == ("succeeded", 2, first.due_at)
     assert second.stdout == "again\n"
     assert second.reason == "re-run: attempt 1 was interrupted"
@@ -247,8 +247,9 @@ async def test_running_run_shows_live_tail_from_file(client, app, clock):
     assert list(app.state.scheduler._output.dir.iterdir()) == []  # files removed once stored
 
 
-async def test_stuck_run_is_repaired_at_next_occurrence(client, app, clock, caplog):
-    s = await make(client, command="echo out-$RANDOM")
+@pytest.mark.parametrize("job_finished", [True, False])
+async def test_stuck_run_is_repaired_at_next_occurrence(client, app, clock, caplog, job_finished):
+    s = await make(client, command="echo out-$RANDOM; exit 3")
     sched = app.state.scheduler
     real_update = sched._update_running
 
@@ -264,6 +265,10 @@ async def test_stuck_run_is_repaired_at_next_occurrence(client, app, clock, capl
     assert "failed to execute/record" in caplog.text  # it is logged
     [stuck] = await runs(app, s["id"])
     assert stuck.status == "running"  # stuck: the result never made it to the DB
+    [status_file] = sched._output.dir.glob("*.status")
+    assert status_file.read_text().splitlines()[-1] == "exit 3"
+    if not job_finished:  # as if the job had died before writing its exit line
+        status_file.write_text(status_file.read_text().splitlines()[0] + "\n")
 
     sched._update_running = real_update  # DB is back
     clock.advance(seconds=60)
@@ -271,10 +276,18 @@ async def test_stuck_run_is_repaired_at_next_occurrence(client, app, clock, capl
     await sched.wait_idle()
     assert "closing stuck run" in caplog.text
     first, current = await runs(app, s["id"])
-    assert first.id == stuck_id and first.status == "interrupted" and first.success is False
-    assert first.reason == "result was not recorded; closed at next occurrence, not re-run"
+    assert first.id == stuck_id and first.success is False
+    if job_finished:  # the job's own status file supplies the result
+        assert (first.status, first.exit_code) == ("failed", 3)
+        assert first.reason == (
+            "result was not recorded; closed at next occurrence; "
+            "result taken from the job's status file"
+        )
+    else:
+        assert first.status == "interrupted"
+        assert first.reason == "result was not recorded; closed at next occurrence, not re-run"
     assert first.stdout.startswith("out-")  # output recovered from its file
-    assert current.id == current_id and current.status == "succeeded"
+    assert current.id == current_id and current.status == "failed" and current.exit_code == 3
     assert (current.attempt, current.due_at) == (1, datetime(2026, 1, 1, 12, 2, tzinfo=UTC))
     assert list(sched._output.dir.iterdir()) == []  # stuck run's files cleaned up
 

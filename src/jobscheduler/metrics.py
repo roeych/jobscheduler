@@ -16,8 +16,9 @@ COUNTERS: dict[str, str] = {
     "jobscheduler_runs_total": "Run rows closed by this process, by final status.",
     "jobscheduler_claim_failures_total": "Schedule claims rolled back due to an error.",
     "jobscheduler_record_failures_total": "Runs whose result could not be recorded.",
-    "jobscheduler_stuck_runs_closed_total": "Stuck runs closed as interrupted at next occurrence.",
-    "jobscheduler_recovered_runs_total": "Interrupted runs re-run by startup recovery.",
+    "jobscheduler_stuck_runs_closed_total": "Stuck runs closed at the next occurrence.",
+    "jobscheduler_recovered_runs_total": "Interrupted runs re-run after a restart.",
+    "jobscheduler_adopted_runs_total": "Jobs found still running at startup and adopted.",
     "jobscheduler_schedules_auto_paused_total": "Schedules auto-paused (due times not computable).",
 }
 
