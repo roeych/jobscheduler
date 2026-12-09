@@ -18,6 +18,7 @@ One Python process (FastAPI + asyncio) with a SQLite database on a docker volume
 | `output.py` | Per-run output files and tail reading |
 | `triggers.py` | Next-due computation (cron via `croniter`, fixed-rate intervals) and validation |
 | `models.py` / `schemas.py` | Tables (`schedules`, `runs`) and API shapes |
+| `repository.py` | Every read and write of `Schedule`/`Run` rows. One unit of work = one session and one transaction (`async with store() as repo`), so the claim's rows and its `next_due_at` update still commit together. No ORM statements anywhere else |
 | `instance_lock.py` | `flock` that makes a second instance on the same DB refuse to start |
 | `metrics.py` | In-process counters + start-delay histogram, Prometheus text format |
 

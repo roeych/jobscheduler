@@ -15,15 +15,13 @@ from collections import Counter
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from sqlalchemy import func, select, update
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-
 from .clock import Clock
 from .config import Settings
 from .executor import ExecSpec, execute, kill_group
 from .metrics import Metrics
 from .models import Run, Schedule
 from .output import OutputStore, group_holds_file, lock_held, read_status, tail_file
+from .repository import Repository, Store
 from .service import ScheduleService
 from .triggers import latest_cron_at_or_before, next_due
 
@@ -75,13 +73,13 @@ def overdue(row: Schedule, now: datetime) -> tuple[list[datetime], datetime, int
 class Scheduler:
     def __init__(
         self,
-        sessions: async_sessionmaker[AsyncSession],
+        store: Store,
         service: ScheduleService,
         settings: Settings,
         clock: Clock,
         output: OutputStore,
     ) -> None:
-        self._sessions = sessions
+        self._store = store
         self._output = output
         self.metrics = Metrics()
         self._service = service
@@ -159,24 +157,17 @@ class Scheduler:
                 await asyncio.wait_for(self._service.wake.wait(), delay)
 
     async def _seconds_until_next_due(self) -> float:
-        async with self._sessions() as session:
-            nxt = await session.scalar(
-                select(func.min(Schedule.next_due_at)).where(Schedule.state == "active")
-            )
+        async with self._store() as repo:
+            nxt = await repo.schedules.earliest_next_due()
         if nxt is None:
             return MAX_IDLE_SECONDS
-        # SQLite's MIN() bypasses the column type; normalise to aware UTC.
-        if isinstance(nxt, str):
-            nxt = datetime.fromisoformat(nxt)
-        if nxt.tzinfo is None:
-            nxt = nxt.replace(tzinfo=self._clock.now().tzinfo)
         secs = (nxt - self._clock.now()).total_seconds()
         return max(0.0, min(secs, MAX_IDLE_SECONDS))
 
     # -- interruption (shared by startup recovery and per-tick repair) ----------------------
 
     async def _close_abandoned(
-        self, session: AsyncSession, run: Run, now: datetime, *, context: str, retry: bool
+        self, repo: Repository, run: Run, now: datetime, *, context: str, retry: bool
     ) -> tuple[Run | None, str]:
         """Close a 'running' row nobody is executing any more. Returns (next attempt, status).
 
@@ -241,7 +232,7 @@ class Scheduler:
                 status="running",
                 reason=f"re-run: attempt {run.attempt} was interrupted",
             )
-            session.add(next_attempt)
+            repo.runs.add(next_attempt)
         run.reason = f"{run.reason}; {note}" if run.reason else note
         return next_attempt, "interrupted"
 
@@ -260,10 +251,8 @@ class Scheduler:
         claimed: list[tuple[Run, ExecSpec]] = []
         adopted: list[tuple[Run, ExecSpec, Path]] = []
         outcomes: Counter[str] = Counter()
-        async with self._service.state_lock, self._sessions() as session:
-            stale = (
-                await session.scalars(select(Run).where(Run.status == "running").order_by(Run.id))
-            ).all()
+        async with self._service.state_lock, self._store() as repo:
+            stale = await repo.runs.running()
             for run in stale:
                 path = self._output.status_path(run.schedule_id, run.due_at, run.attempt)
                 job = read_status(path)
@@ -271,19 +260,19 @@ class Scheduler:
                     note = "adopted after restart: job still running"
                     run.reason = f"{run.reason}; {note}" if run.reason else note
                     run.started_at = run.started_at or job.started_at
-                    schedule = await session.get(Schedule, run.schedule_id)
+                    schedule = await repo.schedules.get(run.schedule_id)
                     assert schedule is not None  # FK cascade guarantees it
                     adopted.append((run, self._spec(schedule), path))
                     continue
                 retry, status = await self._close_abandoned(
-                    session, run, now, context="restart", retry=True
+                    repo, run, now, context="restart", retry=True
                 )
                 outcomes[status] += 1
                 if retry is not None:
-                    schedule = await session.get(Schedule, run.schedule_id)
+                    schedule = await repo.schedules.get(run.schedule_id)
                     assert schedule is not None  # FK cascade guarantees it
                     claimed.append((retry, self._spec(schedule)))
-            await session.commit()
+            await repo.commit()
         # Clears files of closed runs and deleted schedules; adopted jobs are still writing theirs.
         keep = {p for run, _, path in adopted for p in (*self._output.paths(run.id), path)}
         self._output.wipe(keep)
@@ -307,14 +296,8 @@ class Scheduler:
         A failure claiming one schedule is rolled back and logged; the others are unaffected.
         Returns the ids of spawned runs.
         """
-        async with self._sessions() as session:
-            due_ids = (
-                await session.scalars(
-                    select(Schedule.id)
-                    .where(Schedule.state == "active", Schedule.next_due_at <= self._clock.now())
-                    .order_by(Schedule.next_due_at)
-                )
-            ).all()
+        async with self._store() as repo:
+            due_ids = await repo.schedules.due_ids(self._clock.now())
         spawned: list[int] = []
         self._claim_failed = False
         for schedule_id in due_ids:
@@ -336,9 +319,9 @@ class Scheduler:
     async def _claim(self, schedule_id: str) -> int | None:
         """One schedule, one transaction: repair stuck rows, write missed/skipped/running rows,
         advance next_due_at, COMMIT, then spawn. Returns the spawned run id, if any."""
-        async with self._service.state_lock, self._sessions() as session:
+        async with self._service.state_lock, self._store() as repo:
             now = self._clock.now()  # after the lock: waiting on it must not leave `now` stale
-            row = await session.get(Schedule, schedule_id)
+            row = await repo.schedules.get(schedule_id)
             if (
                 row is None
                 or row.state != "active"
@@ -350,11 +333,7 @@ class Scheduler:
 
             busy_run_id: int | None = None
             repaired: list[tuple[Run, str]] = []
-            running = (
-                await session.scalars(
-                    select(Run).where(Run.schedule_id == schedule_id, Run.status == "running")
-                )
-            ).all()
+            running = await repo.runs.running_for(schedule_id)
             for run in running:
                 if run.id in self._tasks:  # genuinely in flight in this process (e.g. long run)
                     busy_run_id = run.id
@@ -364,7 +343,7 @@ class Scheduler:
                 # has one, else as interrupted -- and carry on with the current occurrence. The
                 # stuck occurrence is NOT re-run (decision, see SPEC §10).
                 _, closed_as = await self._close_abandoned(
-                    session, run, now, context="stuck", retry=False
+                    repo, run, now, context="stuck", retry=False
                 )
                 log.warning(
                     "closing stuck run=%s schedule=%s as %s (result was never recorded); "
@@ -389,7 +368,7 @@ class Scheduler:
                 row.next_due_at = None
                 row.paused_reason = f"auto-paused: cannot compute due times: {exc}"
                 row.updated_at = now
-                await session.commit()
+                await repo.commit()
                 self._discard(repaired)
                 self._count_repaired(repaired)
                 self.metrics.inc("jobscheduler_schedules_auto_paused_total")
@@ -399,18 +378,10 @@ class Scheduler:
             # still at the due time we read. state_lock already serialises this process's writers;
             # this makes the database itself refuse a claim on a schedule that was paused,
             # deleted or claimed by any other writer in between (no row locks in SQLite).
-            advanced = await session.execute(
-                update(Schedule)
-                .where(
-                    Schedule.id == schedule_id,
-                    Schedule.state == "active",
-                    Schedule.next_due_at == seen_due_at,
-                )
-                .values(next_due_at=next_due_at)
-                .execution_options(synchronize_session=False)
-            )
-            if advanced.rowcount != 1:
-                await session.rollback()
+            if not await repo.schedules.advance_if_unchanged(
+                schedule_id, seen=seen_due_at, new=next_due_at
+            ):
+                await repo.rollback()
                 log.warning(
                     "schedule=%s changed since it was read (paused, deleted or claimed); "
                     "claim abandoned",
@@ -426,7 +397,7 @@ class Scheduler:
                         if exact
                         else " (+more further missed, not recorded or counted)"
                     )
-                session.add(
+                repo.runs.add(
                     Run(schedule_id=row.id, due_at=d, attempt=1, status="missed", reason=reason)
                 )
             count = str(total) if exact else f">={total}"
@@ -434,7 +405,7 @@ class Scheduler:
             claimed: Run | None = None
             if busy_run_id is not None:
                 skip = f"previous run {busy_run_id} still running"
-                session.add(
+                repo.runs.add(
                     Run(
                         schedule_id=row.id,
                         due_at=latest,
@@ -452,9 +423,9 @@ class Scheduler:
                     reason=late,
                     claimed_at=now,
                 )
-                session.add(claimed)
+                repo.runs.add(claimed)
             spec = self._spec(row)
-            await session.commit()  # <-- the claim. Nothing has been spawned yet.
+            await repo.commit()  # <-- the claim. Nothing has been spawned yet.
 
             # No await between the commit and the spawn.
             self._discard(repaired)
@@ -569,15 +540,15 @@ class Scheduler:
         limit = self._settings.output_limit_bytes
         out, err = tail_file(stdout_path, limit), tail_file(stderr_path, limit)
         note = f"timed out after {spec.timeout_seconds}s; {killed}"
-        async with self._service.state_lock, self._sessions() as session:
-            run = await session.get(Run, run_id)
+        async with self._service.state_lock, self._store() as repo:
+            run = await repo.runs.get(run_id)
             if run is None or run.status != "running":
                 return  # deleted with its schedule, or already closed
             run.status, run.success, run.finished_at = "timed_out", False, self._clock.now()
             run.stdout, run.stdout_truncated = out.text, out.truncated
             run.stderr, run.stderr_truncated = err.text, err.truncated
             run.reason = f"{run.reason}; {note}" if run.reason else note
-            await session.commit()
+            await repo.commit()
         self._output.discard(run_id)
         self._output.discard_status(status_path)
         self.metrics.inc("jobscheduler_runs_total", status="timed_out")
@@ -586,19 +557,19 @@ class Scheduler:
     async def _finish_adopted(self, run_id: int) -> None:
         """The lock was released: record the result, or re-run if the job died without one."""
         retry_spec: tuple[Run, ExecSpec] | None = None
-        async with self._service.state_lock, self._sessions() as session:
-            run = await session.get(Run, run_id)
+        async with self._service.state_lock, self._store() as repo:
+            run = await repo.runs.get(run_id)
             if run is None or run.status != "running":
                 return  # deleted with its schedule, or already closed
             path = self._output.status_path(run.schedule_id, run.due_at, run.attempt)
             retry, status = await self._close_abandoned(
-                session, run, self._clock.now(), context="adopted", retry=True
+                repo, run, self._clock.now(), context="adopted", retry=True
             )
             if retry is not None:
-                schedule = await session.get(Schedule, run.schedule_id)
+                schedule = await repo.schedules.get(run.schedule_id)
                 assert schedule is not None
                 retry_spec = (retry, self._spec(schedule))
-            await session.commit()
+            await repo.commit()
         self._output.discard(run_id)
         self._output.discard_status(path)
         self.metrics.inc("jobscheduler_runs_total", status=status)
@@ -609,11 +580,9 @@ class Scheduler:
 
     async def _update_running(self, run_id: int, **values: object) -> None:
         # Guarded on status so a finished/recovered row is never overwritten.
-        async with self._sessions() as session:
-            await session.execute(
-                update(Run).where(Run.id == run_id, Run.status == "running").values(**values)
-            )
-            await session.commit()
+        async with self._store() as repo:
+            await repo.runs.update_if_running(run_id, **values)
+            await repo.commit()
 
     async def _execute(
         self,
