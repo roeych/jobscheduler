@@ -21,4 +21,7 @@ Steps 1–3 are covered only by the happy paths in `tests/test_api.py` and `test
 - [ ] **Stuck run on a paused schedule**: stays `running` until resume + next due, or a restart.
 - [ ] **Crash between claim commit and spawn** (row `running`, no process ever started): covered by the
       same recovery path as the kill test, but not exercised by a dedicated test.
-- [ ] **SIGTERM end to end**: `docker compose stop` with a run longer than the grace -> re-run on next start.
+- [x] **SIGTERM end to end**: `tests/test_crash_recovery.py::test_sigterm_*`. A job within the grace is
+      recorded by the stopping instance; one past it is left running, outlives the interpreter and is
+      adopted. Still manual only: the Docker variant (`docker compose stop` -> the job dies with the
+      container -> re-run on next start).

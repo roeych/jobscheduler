@@ -9,18 +9,21 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import logging
-from datetime import datetime, timedelta
+from collections import Counter
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .clock import Clock
 from .config import Settings
-from .executor import ExecSpec, execute
+from .executor import ExecSpec, execute, kill_group
 from .metrics import Metrics
 from .models import Run, Schedule
-from .output import OutputStore
+from .output import OutputStore, group_holds_file, lock_held, read_status, tail_file
 from .service import ScheduleService
 from .triggers import latest_cron_at_or_before, next_due
 
@@ -30,6 +33,7 @@ MAX_IDLE_SECONDS = 30.0  # safety re-check even if nothing wakes us
 CLAIM_RETRY_SECONDS = 1.0  # back-off after a failed claim (it stays due; don't spin)
 MISSED_ROW_CAP = 100
 MAX_ATTEMPTS = 3  # per occurrence; only crash/shutdown interruptions cause another attempt
+ADOPT_POLL_SECONDS = 1.0  # how often an adopted job's lock is re-checked
 
 
 def _next(row: Schedule, after: datetime) -> datetime:
@@ -103,10 +107,11 @@ class Scheduler:
         return self._loop_task is not None and not self._loop_task.done()
 
     async def stop(self, grace_seconds: float) -> None:
-        """Stop claiming; let in-flight runs finish for `grace_seconds`, then kill them.
+        """Stop claiming; let in-flight runs finish for `grace_seconds`, then stop waiting.
 
-        Killed runs are left 'running' in the DB on purpose: startup recovery treats them exactly
-        like a crash (one code path for the guarantee).
+        Jobs still running then are NOT killed: their rows stay 'running' and the next start adopts
+        them through their status-file lock (see recover). In a container the jobs die anyway when
+        the container stops; the next start then finds the lock free and re-runs them.
         """
         self._stopping = True
         self._service.wake.set()
@@ -120,7 +125,7 @@ class Scheduler:
             await asyncio.gather(*pending, return_exceptions=True)
 
     async def cancel_schedule(self, schedule_id: str) -> None:
-        """Kill in-flight runs of a (deleted) schedule."""
+        """Kill in-flight (and adopted) runs of a (deleted) schedule."""
         tasks = [t for sid, t in self._tasks.values() if sid == schedule_id]
         ids = [rid for rid, (sid, _) in self._tasks.items() if sid == schedule_id]
         for t in tasks:
@@ -128,6 +133,7 @@ class Scheduler:
         await asyncio.gather(*tasks, return_exceptions=True)
         for rid in ids:
             self._output.discard(rid)
+        self._output.discard_schedule_statuses(schedule_id)
 
     async def wait_idle(self) -> None:
         """Wait for all in-flight runs to finish (tests)."""
@@ -169,21 +175,59 @@ class Scheduler:
 
     # -- interruption (shared by startup recovery and per-tick repair) ----------------------
 
-    async def _interrupt(
-        self, session: AsyncSession, run: Run, now: datetime, note: str, *, retry: bool
-    ) -> Run | None:
-        """Close an abandoned 'running' row; with `retry`, below MAX_ATTEMPTS add the next attempt.
+    async def _close_abandoned(
+        self, session: AsyncSession, run: Run, now: datetime, *, context: str, retry: bool
+    ) -> tuple[Run | None, str]:
+        """Close a 'running' row nobody is executing any more. Returns (next attempt, status).
 
-        Keeps whatever output the abandoned attempt left in its files. The caller commits, then
-        discards the files and spawns the returned retry -- the same claim-before-spawn rule.
+        `context` is "restart" (startup recovery, lock found free), "adopted" (an adopted job's
+        lock was released) or "stuck" (result never recorded while the service kept running).
+        The job's own status file decides what happened:
+        - exit line   -> the command finished: record that result; never re-run it;
+        - start only  -> it died mid-run (its lock is free, so no process of it is left);
+        - no start    -> the command never started.
+        The last two become 'interrupted' and, with `retry` and below MAX_ATTEMPTS, get the next
+        attempt for the same due_at. Output tails are kept. The caller commits, then discards the
+        files and spawns the returned attempt -- the same claim-before-spawn rule.
         """
         out, err = self._output.tail(run.id)
         if self._output.exists(run.id):
             run.stdout, run.stdout_truncated = out.text, out.truncated
             run.stderr, run.stderr_truncated = err.text, err.truncated
+        job = read_status(self._output.status_path(run.schedule_id, run.due_at, run.attempt))
+        started = job is not None and job.started_at is not None
+
+        if job is not None and job.exit_code is not None:
+            code = job.exit_code
+            run.status = "succeeded" if code == 0 else "failed"
+            run.success = code == 0
+            run.exit_code = code
+            run.started_at = run.started_at or job.started_at
+            run.finished_at = job.finished_at or now
+            if run.started_at is not None:
+                elapsed = (run.finished_at - run.started_at).total_seconds()
+                run.duration_ms = max(0, int(elapsed * 1000))
+            note = {
+                "restart": "service stopped before the result was saved; ",
+                "adopted": "",  # the row already says "adopted after restart: ..."
+                "stuck": "result was not recorded; closed at next occurrence; ",
+            }[context] + "result taken from the job's status file"
+            run.reason = f"{run.reason}; {note}" if run.reason else note
+            return None, run.status
+
         run.status = "interrupted"
         run.success = False
         run.finished_at = now
+        if context == "restart":
+            note = (
+                "service stopped while running"
+                if started
+                else "service stopped before the command started"
+            )
+        elif context == "adopted":
+            note = "job ended without writing its exit line"
+        else:
+            note = "result was not recorded; closed at next occurrence, not re-run"
         next_attempt: Run | None = None
         if retry and run.attempt >= MAX_ATTEMPTS:
             note += f"; max attempts ({MAX_ATTEMPTS}) reached, not re-run"
@@ -199,34 +243,57 @@ class Scheduler:
             )
             session.add(next_attempt)
         run.reason = f"{run.reason}; {note}" if run.reason else note
-        return next_attempt
+        return next_attempt, "interrupted"
 
     async def recover(self) -> list[int]:
         """Run once at startup, before the loop. Returns the run ids of re-started attempts.
 
-        Every 'running' row is abandoned: only one instance can exist (instance lock) and it has
-        just started. Each is marked 'interrupted' and, below MAX_ATTEMPTS, a new attempt for the
-        same due_at is claimed in the same transaction (then spawned) -- the at-least-once path.
-        No process is signalled: we cannot safely tell a leftover child from a reused pid.
+        Every 'running' row was left by a previous instance (only one can exist: instance lock).
+        Its job's status file and lock decide:
+        - lock held, no exit line -> the job outlived the service: ADOPT it (row stays 'running';
+          a watcher records the result when the lock is released, or times it out);
+        - otherwise -> _close_abandoned: a finished job's result is recorded; a dead or never
+          started one is marked 'interrupted' and, below MAX_ATTEMPTS, a new attempt for the same
+          due_at is claimed in the same transaction (then spawned) -- the at-least-once path.
         """
         now = self._clock.now()
         claimed: list[tuple[Run, ExecSpec]] = []
+        adopted: list[tuple[Run, ExecSpec, Path]] = []
+        outcomes: Counter[str] = Counter()
         async with self._service.state_lock, self._sessions() as session:
             stale = (
                 await session.scalars(select(Run).where(Run.status == "running").order_by(Run.id))
             ).all()
             for run in stale:
-                retry = await self._interrupt(
-                    session, run, now, "service stopped while running", retry=True
+                path = self._output.status_path(run.schedule_id, run.due_at, run.attempt)
+                job = read_status(path)
+                if job is not None and job.exit_code is None and lock_held(path):
+                    note = "adopted after restart: job still running"
+                    run.reason = f"{run.reason}; {note}" if run.reason else note
+                    run.started_at = run.started_at or job.started_at
+                    schedule = await session.get(Schedule, run.schedule_id)
+                    assert schedule is not None  # FK cascade guarantees it
+                    adopted.append((run, self._spec(schedule), path))
+                    continue
+                retry, status = await self._close_abandoned(
+                    session, run, now, context="restart", retry=True
                 )
+                outcomes[status] += 1
                 if retry is not None:
                     schedule = await session.get(Schedule, run.schedule_id)
                     assert schedule is not None  # FK cascade guarantees it
                     claimed.append((retry, self._spec(schedule)))
             await session.commit()
-        self._output.wipe()  # nothing is in flight yet; also clears files of deleted schedules
-        self.metrics.inc("jobscheduler_runs_total", len(stale), status="interrupted")
+        # Clears files of closed runs and deleted schedules; adopted jobs are still writing theirs.
+        keep = {p for run, _, path in adopted for p in (*self._output.paths(run.id), path)}
+        self._output.wipe(keep)
+        for status, n in outcomes.items():
+            self.metrics.inc("jobscheduler_runs_total", n, status=status)
         self.metrics.inc("jobscheduler_recovered_runs_total", len(claimed))
+        self.metrics.inc("jobscheduler_adopted_runs_total", len(adopted))
+        for run, spec, path in adopted:
+            log.warning("adopted run=%s due=%s attempt=%s", run.id, run.due_at, run.attempt)
+            self._watch(run, spec, path)
         for run, spec in claimed:
             log.warning("recovered run=%s due=%s attempt=%s", run.id, run.due_at, run.attempt)
             self._spawn(run, spec, meter=False)  # start delay is only metered for tick claims
@@ -279,9 +346,10 @@ class Scheduler:
                 or row.next_due_at > now
             ):
                 return None  # deleted, paused or already claimed since the scan
+            seen_due_at = row.next_due_at  # what the conditional claim below compares against
 
             busy_run_id: int | None = None
-            repaired: list[int] = []
+            repaired: list[tuple[Run, str]] = []
             running = (
                 await session.scalars(
                     select(Run).where(Run.schedule_id == schedule_id, Run.status == "running")
@@ -292,22 +360,20 @@ class Scheduler:
                     busy_run_id = run.id
                     continue
                 # 'running' in the DB but no task here: its result failed to be recorded
-                # (logged when it happened). Close it as interrupted and carry on with the
-                # current occurrence -- the stuck occurrence is NOT re-run (decision, see SPEC §10).
+                # (logged when it happened). Close it -- with its real result if its status file
+                # has one, else as interrupted -- and carry on with the current occurrence. The
+                # stuck occurrence is NOT re-run (decision, see SPEC §10).
+                _, closed_as = await self._close_abandoned(
+                    session, run, now, context="stuck", retry=False
+                )
                 log.warning(
-                    "closing stuck run=%s schedule=%s as interrupted (result was never recorded); "
+                    "closing stuck run=%s schedule=%s as %s (result was never recorded); "
                     "continuing with the current occurrence",
                     run.id,
                     schedule_id,
+                    closed_as,
                 )
-                repaired.append(run.id)
-                await self._interrupt(
-                    session,
-                    run,
-                    now,
-                    "result was not recorded; closed at next occurrence, not re-run",
-                    retry=False,
-                )
+                repaired.append((run, closed_as))
 
             # Compute everything that can fail before writing occurrence rows.
             try:
@@ -327,6 +393,29 @@ class Scheduler:
                 self._discard(repaired)
                 self._count_repaired(repaired)
                 self.metrics.inc("jobscheduler_schedules_auto_paused_total")
+                return None
+
+            # The conditional claim: advance next_due_at only if the schedule is still active and
+            # still at the due time we read. state_lock already serialises this process's writers;
+            # this makes the database itself refuse a claim on a schedule that was paused,
+            # deleted or claimed by any other writer in between (no row locks in SQLite).
+            advanced = await session.execute(
+                update(Schedule)
+                .where(
+                    Schedule.id == schedule_id,
+                    Schedule.state == "active",
+                    Schedule.next_due_at == seen_due_at,
+                )
+                .values(next_due_at=next_due_at)
+                .execution_options(synchronize_session=False)
+            )
+            if advanced.rowcount != 1:
+                await session.rollback()
+                log.warning(
+                    "schedule=%s changed since it was read (paused, deleted or claimed); "
+                    "claim abandoned",
+                    schedule_id,
+                )
                 return None
 
             for i, d in enumerate(missed):
@@ -364,7 +453,6 @@ class Scheduler:
                     claimed_at=now,
                 )
                 session.add(claimed)
-            row.next_due_at = next_due_at
             spec = self._spec(row)
             await session.commit()  # <-- the claim. Nothing has been spawned yet.
 
@@ -380,14 +468,17 @@ class Scheduler:
             self._spawn(claimed, spec, meter=True)
             return claimed.id
 
-    def _count_repaired(self, run_ids: list[int]) -> None:
-        if run_ids:
-            self.metrics.inc("jobscheduler_runs_total", len(run_ids), status="interrupted")
-            self.metrics.inc("jobscheduler_stuck_runs_closed_total", len(run_ids))
+    def _count_repaired(self, repaired: list[tuple[Run, str]]) -> None:
+        for _, status in repaired:
+            self.metrics.inc("jobscheduler_runs_total", status=status)
+        self.metrics.inc("jobscheduler_stuck_runs_closed_total", len(repaired))
 
-    def _discard(self, run_ids: list[int]) -> None:
-        for run_id in run_ids:
-            self._output.discard(run_id)
+    def _discard(self, repaired: list[tuple[Run, str]]) -> None:
+        for run, _ in repaired:
+            self._output.discard(run.id)
+            self._output.discard_status(
+                self._output.status_path(run.schedule_id, run.due_at, run.attempt)
+            )
 
     def _spec(self, row: Schedule) -> ExecSpec:
         return ExecSpec(
@@ -400,13 +491,121 @@ class Scheduler:
     # -- execute ---------------------------------------------------------------------------
 
     def _spawn(self, run: Run, spec: ExecSpec, *, meter: bool) -> None:
-        """`meter`: record the start delay (tick claims only; recovery re-runs are not metered)."""
+        """`meter`: record the start delay (tick claims only; recovery re-runs are not metered).
+
+        The job gets JOB_RUN_KEY (one per occurrence, the same for every attempt, so a job can
+        de-duplicate a re-run) and JOB_ATTEMPT. Ours win over a schedule's own env of that name.
+        """
         run_id = run.id
+        due = run.due_at.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        spec = dataclasses.replace(
+            spec,
+            env={
+                **(spec.env or {}),
+                "JOB_RUN_KEY": f"{run.schedule_id}:{due}",
+                "JOB_ATTEMPT": str(run.attempt),
+            },
+        )
+        status_path = self._output.status_path(run.schedule_id, run.due_at, run.attempt)
         task = asyncio.create_task(
-            self._execute(run_id, run.due_at, spec, run.reason, meter), name=f"run-{run_id}"
+            self._execute(run_id, run.due_at, spec, run.reason, meter, status_path),
+            name=f"run-{run_id}",
         )
         self._tasks[run_id] = (run.schedule_id, task)
         task.add_done_callback(lambda _t: self._tasks.pop(run_id, None))
+
+    def _watch(self, run: Run, spec: ExecSpec, status_path: Path) -> None:
+        """Track an adopted job like an in-flight run: the schedule counts as busy, and deleting
+        the schedule stops it."""
+        run_id = run.id
+        task = asyncio.create_task(
+            self._watch_adopted(run_id, run.started_at, spec, status_path), name=f"adopted-{run_id}"
+        )
+        self._tasks[run_id] = (run.schedule_id, task)
+        task.add_done_callback(lambda _t: self._tasks.pop(run_id, None))
+
+    async def _watch_adopted(
+        self, run_id: int, started_at: datetime | None, spec: ExecSpec, status_path: Path
+    ) -> None:
+        """Wait for an adopted job's lock to be released, enforcing its timeout meanwhile."""
+        job = read_status(status_path)
+        pgid = job.pgid if job is not None else None
+        deadline = None
+        if spec.timeout_seconds is not None:
+            deadline = (started_at or self._clock.now()) + timedelta(seconds=spec.timeout_seconds)
+        try:
+            while lock_held(status_path):
+                if deadline is not None and self._clock.now() >= deadline:
+                    await self._time_out_adopted(run_id, pgid, spec, status_path)
+                    return
+                await asyncio.sleep(ADOPT_POLL_SECONDS)
+            await self._finish_adopted(run_id)
+        except asyncio.CancelledError:
+            if not self._stopping:  # schedule deleted: stop the job, as for any in-flight run
+                self._kill_adopted(run_id, pgid, status_path)
+            raise
+        except Exception:
+            self.metrics.inc("jobscheduler_record_failures_total")
+            log.exception("adopted run=%s: failed to record; repaired at next occurrence", run_id)
+
+    def _kill_adopted(self, run_id: int, pgid: int | None, status_path: Path) -> str:
+        """Kill an adopted job's process group only if it is provably still the job's."""
+        if pgid is None:
+            return "process group unknown; not killed"
+        proof = group_holds_file(pgid, status_path)
+        if proof is True and lock_held(status_path):
+            kill_group(pgid)
+            log.warning("adopted run=%s: killed process group %s", run_id, pgid)
+            return "group killed"
+        if proof is None:
+            return "cannot prove the process group is the job's on this OS; not killed"
+        return "job's process group no longer holds its lock; not killed"
+
+    async def _time_out_adopted(
+        self, run_id: int, pgid: int | None, spec: ExecSpec, status_path: Path
+    ) -> None:
+        killed = self._kill_adopted(run_id, pgid, status_path)
+        stdout_path, stderr_path = self._output.paths(run_id)
+        limit = self._settings.output_limit_bytes
+        out, err = tail_file(stdout_path, limit), tail_file(stderr_path, limit)
+        note = f"timed out after {spec.timeout_seconds}s; {killed}"
+        async with self._service.state_lock, self._sessions() as session:
+            run = await session.get(Run, run_id)
+            if run is None or run.status != "running":
+                return  # deleted with its schedule, or already closed
+            run.status, run.success, run.finished_at = "timed_out", False, self._clock.now()
+            run.stdout, run.stdout_truncated = out.text, out.truncated
+            run.stderr, run.stderr_truncated = err.text, err.truncated
+            run.reason = f"{run.reason}; {note}" if run.reason else note
+            await session.commit()
+        self._output.discard(run_id)
+        self._output.discard_status(status_path)
+        self.metrics.inc("jobscheduler_runs_total", status="timed_out")
+        log.warning("adopted run=%s timed out (%s)", run_id, killed)
+
+    async def _finish_adopted(self, run_id: int) -> None:
+        """The lock was released: record the result, or re-run if the job died without one."""
+        retry_spec: tuple[Run, ExecSpec] | None = None
+        async with self._service.state_lock, self._sessions() as session:
+            run = await session.get(Run, run_id)
+            if run is None or run.status != "running":
+                return  # deleted with its schedule, or already closed
+            path = self._output.status_path(run.schedule_id, run.due_at, run.attempt)
+            retry, status = await self._close_abandoned(
+                session, run, self._clock.now(), context="adopted", retry=True
+            )
+            if retry is not None:
+                schedule = await session.get(Schedule, run.schedule_id)
+                assert schedule is not None
+                retry_spec = (retry, self._spec(schedule))
+            await session.commit()
+        self._output.discard(run_id)
+        self._output.discard_status(path)
+        self.metrics.inc("jobscheduler_runs_total", status=status)
+        log.info("adopted run=%s finished: %s", run_id, status)
+        if retry_spec is not None:
+            self.metrics.inc("jobscheduler_recovered_runs_total")
+            self._spawn(*retry_spec, meter=False)
 
     async def _update_running(self, run_id: int, **values: object) -> None:
         # Guarded on status so a finished/recovered row is never overwritten.
@@ -423,6 +622,7 @@ class Scheduler:
         spec: ExecSpec,
         claim_reason: str | None,
         meter: bool,
+        status_path: Path,
     ) -> None:
         try:
             async with self._sem:
@@ -460,7 +660,9 @@ class Scheduler:
                     stdout_path=stdout_path,
                     stderr_path=stderr_path,
                     output_limit=self._settings.output_limit_bytes,
+                    status_path=status_path,
                     on_start=on_start,
+                    kill_on_cancel=lambda: not self._stopping,  # shutdown leaves jobs running
                 )
                 await self._update_running(
                     run_id,
@@ -480,13 +682,19 @@ class Scheduler:
                     reason="; ".join(x for x in (claim_reason, result.reason) if x) or None,
                 )
                 self._output.discard(run_id)  # tail is in the DB now
+                self._output.discard_status(status_path)
                 self.metrics.inc("jobscheduler_runs_total", status=result.status)
                 log.info(
                     "finished run=%s status=%s exit=%s", run_id, result.status, result.exit_code
                 )
         except asyncio.CancelledError:
-            # Row intentionally left 'running' (files kept): recovery re-runs it, or it was deleted.
-            log.warning("run=%s cancelled; process group killed", run_id)
+            # Row intentionally left 'running' (files kept). Shutdown: the job is left running and
+            # the next start adopts it (or re-runs it if it died). Delete: the job was killed.
+            log.warning(
+                "run=%s cancelled; %s",
+                run_id,
+                "job left running for the next start" if self._stopping else "process group killed",
+            )
             raise
         except Exception:
             self.metrics.inc("jobscheduler_record_failures_total")

@@ -1,6 +1,7 @@
 import asyncio
 from datetime import UTC, datetime
 
+import pytest
 from sqlalchemy import select
 
 from jobscheduler.models import Run
@@ -195,7 +196,7 @@ async def test_recover_reruns_interrupted_occurrence(client, app):
     await app.state.scheduler.wait_idle()
     first, second = await runs(app, s["id"])
     assert (first.status, first.attempt, first.success) == ("interrupted", 1, False)
-    assert first.reason == "service stopped while running"
+    assert first.reason == "service stopped before the command started"  # no status file
     assert (second.status, second.attempt, second.due_at) == ("succeeded", 2, first.due_at)
     assert second.stdout == "again\n"
     assert second.reason == "re-run: attempt 1 was interrupted"
@@ -246,8 +247,9 @@ async def test_running_run_shows_live_tail_from_file(client, app, clock):
     assert list(app.state.scheduler._output.dir.iterdir()) == []  # files removed once stored
 
 
-async def test_stuck_run_is_repaired_at_next_occurrence(client, app, clock, caplog):
-    s = await make(client, command="echo out-$RANDOM")
+@pytest.mark.parametrize("job_finished", [True, False])
+async def test_stuck_run_is_repaired_at_next_occurrence(client, app, clock, caplog, job_finished):
+    s = await make(client, command="echo out-$RANDOM; exit 3")
     sched = app.state.scheduler
     real_update = sched._update_running
 
@@ -263,6 +265,10 @@ async def test_stuck_run_is_repaired_at_next_occurrence(client, app, clock, capl
     assert "failed to execute/record" in caplog.text  # it is logged
     [stuck] = await runs(app, s["id"])
     assert stuck.status == "running"  # stuck: the result never made it to the DB
+    [status_file] = sched._output.dir.glob("*.status")
+    assert status_file.read_text().splitlines()[-1] == "exit 3"
+    if not job_finished:  # as if the job had died before writing its exit line
+        status_file.write_text(status_file.read_text().splitlines()[0] + "\n")
 
     sched._update_running = real_update  # DB is back
     clock.advance(seconds=60)
@@ -270,10 +276,18 @@ async def test_stuck_run_is_repaired_at_next_occurrence(client, app, clock, capl
     await sched.wait_idle()
     assert "closing stuck run" in caplog.text
     first, current = await runs(app, s["id"])
-    assert first.id == stuck_id and first.status == "interrupted" and first.success is False
-    assert first.reason == "result was not recorded; closed at next occurrence, not re-run"
+    assert first.id == stuck_id and first.success is False
+    if job_finished:  # the job's own status file supplies the result
+        assert (first.status, first.exit_code) == ("failed", 3)
+        assert first.reason == (
+            "result was not recorded; closed at next occurrence; "
+            "result taken from the job's status file"
+        )
+    else:
+        assert first.status == "interrupted"
+        assert first.reason == "result was not recorded; closed at next occurrence, not re-run"
     assert first.stdout.startswith("out-")  # output recovered from its file
-    assert current.id == current_id and current.status == "succeeded"
+    assert current.id == current_id and current.status == "failed" and current.exit_code == 3
     assert (current.attempt, current.due_at) == (1, datetime(2026, 1, 1, 12, 2, tzinfo=UTC))
     assert list(sched._output.dir.iterdir()) == []  # stuck run's files cleaned up
 
@@ -439,3 +453,79 @@ async def test_metrics_endpoint(client, app, clock):
     ):
         assert line in body.splitlines(), line
     assert "# TYPE jobscheduler_start_delay_seconds histogram" in body
+
+
+async def test_pause_between_scan_and_claim_is_honoured(client, app, clock):
+    """In-process path: the API pauses after tick() scanned the schedule as due."""
+    s = await make(client)
+    sched = app.state.scheduler
+    real_claim = sched._claim
+
+    async def pause_then_claim(schedule_id):
+        await client.post(f"/schedules/{schedule_id}/pause")  # takes state_lock, commits
+        return await real_claim(schedule_id)
+
+    sched._claim = pause_then_claim
+    clock.advance(seconds=60)
+    assert await sched.tick() == []
+    assert await runs(app, s["id"]) == []
+    assert (await client.get(f"/schedules/{s['id']}")).json()["state"] == "paused"
+
+
+def _paused(sid):
+    from sqlalchemy import update as sql_update
+
+    from jobscheduler.models import Schedule
+
+    return sql_update(Schedule).where(Schedule.id == sid).values(state="paused", next_due_at=None)
+
+
+def _deleted(sid):
+    from sqlalchemy import delete as sql_delete
+
+    from jobscheduler.models import Schedule
+
+    return sql_delete(Schedule).where(Schedule.id == sid)
+
+
+def _claimed_elsewhere(sid):
+    from sqlalchemy import update as sql_update
+
+    from jobscheduler.models import Schedule
+
+    later = datetime(2026, 1, 1, 13, 0, tzinfo=UTC)
+    return sql_update(Schedule).where(Schedule.id == sid).values(next_due_at=later)
+
+
+@pytest.mark.parametrize("change", [_paused, _deleted, _claimed_elsewhere])
+async def test_claim_is_conditional_in_the_database(
+    client, app, clock, caplog, monkeypatch, change
+):
+    """Another writer (no app lock, own connection) changes the schedule after _claim has read it
+    as active and due, but before _claim writes. The database must refuse the claim."""
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    from jobscheduler.models import Schedule
+
+    s = await make(client)
+    real_get = AsyncSession.get
+    fired = False
+
+    async def get_then_change(self, entity, ident, *args, **kwargs):
+        nonlocal fired
+        row = await real_get(self, entity, ident, *args, **kwargs)
+        if entity is Schedule and ident == s["id"] and not fired:
+            fired = True
+            async with app.state.sessions() as other:
+                await other.execute(change(s["id"]))
+                await other.commit()
+        return row
+
+    monkeypatch.setattr(AsyncSession, "get", get_then_change)
+    clock.advance(seconds=60)
+    spawned = await app.state.scheduler.tick()
+    await app.state.scheduler.wait_idle()
+
+    assert fired  # the change really landed between the read and the write
+    assert spawned == []
+    assert await runs(app, s["id"]) == []  # nothing claimed, nothing half-written

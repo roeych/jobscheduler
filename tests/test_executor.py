@@ -2,11 +2,12 @@ import asyncio
 import os
 import sys
 import time
+from datetime import UTC, datetime
 
 import pytest
 
 from jobscheduler.executor import ExecSpec, execute
-from jobscheduler.output import tail_file
+from jobscheduler.output import lock_held, read_status, tail_file
 
 LIMIT = 8192
 
@@ -96,3 +97,72 @@ async def test_cancellation_kills_process(tmp_path):
         await task
     await asyncio.sleep(1.8)
     assert not marker.exists()
+
+
+async def run_with_status(cmd: str, status_path, **kw) -> object:
+    return await execute(
+        ExecSpec(command=cmd, **kw),
+        stdout_path=OUT / "1.stdout",  # noqa: F821
+        stderr_path=OUT / "1.stderr",  # noqa: F821
+        output_limit=LIMIT,
+        status_path=status_path,
+    )
+
+
+@pytest.mark.parametrize(("cmd", "code"), [("echo hi", 0), ("exit 5", 5), ("false", 1)])
+async def test_status_file_has_start_and_exit_lines(tmp_path, cmd, code):
+    st = tmp_path / "job.status"
+    r = await run_with_status(cmd, st)
+    assert r.exit_code == code if code else r.success
+    job = read_status(st)
+    assert job.exit_code == code  # written even when the command itself calls `exit`
+    assert job.pgid == r.pid  # the job's shell leads its own process group
+    assert abs((job.started_at - datetime.now(UTC)).total_seconds()) < 10
+    start, end = st.read_text().splitlines()
+    assert start.startswith("start ") and start.split()[1][-5] in "+-"  # local time with offset
+    assert end == f"exit {code}"
+
+
+async def test_status_file_absent_without_status_path(tmp_path):
+    await run("echo hi")
+    assert not list(tmp_path.glob("**/*.status"))
+
+
+async def test_job_holds_status_lock_while_alive(tmp_path):
+    st = tmp_path / "job.status"
+    task = asyncio.create_task(run_with_status("sleep 0.5", st))
+    await asyncio.sleep(0.2)
+    assert lock_held(st)  # held by the job, not by us
+    await task
+    assert not lock_held(st)  # released by the kernel when the job exited
+
+
+async def test_background_child_keeps_the_lock(tmp_path):
+    st = tmp_path / "job.status"
+    r = await run_with_status("sleep 0.6 >/dev/null 2>&1 &", st)
+    assert r.success and read_status(st).exit_code == 0
+    assert lock_held(st)  # the leftover child inherited it: the job is not fully gone
+    await asyncio.sleep(0.8)
+    assert not lock_held(st)
+
+
+async def test_cancel_can_leave_the_job_running(tmp_path):
+    st = tmp_path / "job.status"
+    marker = tmp_path / "done"
+    task = asyncio.create_task(
+        execute(
+            ExecSpec(command=f"sleep 0.5; touch {marker}"),
+            stdout_path=OUT / "1.stdout",  # noqa: F821
+            stderr_path=OUT / "1.stderr",  # noqa: F821
+            output_limit=LIMIT,
+            status_path=st,
+            kill_on_cancel=lambda: False,  # graceful shutdown
+        )
+    )
+    await asyncio.sleep(0.2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert lock_held(st)  # still running
+    await asyncio.sleep(0.6)
+    assert marker.exists() and read_status(st).exit_code == 0

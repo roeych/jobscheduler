@@ -1,6 +1,9 @@
 services:
   scheduler:
     build: .
+    # PID 1 is a tiny init, not the service: it reaps processes jobs leave behind (no zombies),
+    # and when the service dies the container stops, taking every job with it.
+    init: true
     ports:
       - "127.0.0.1:8000:8000"  # unauthenticated API that runs commands: keep it on localhost
     environment:
@@ -9,7 +12,7 @@ services:
       SHUTDOWN_GRACE_SECONDS: "30"
     volumes:
       - scheduler-data:/data
-    stop_grace_period: 40s  # > SHUTDOWN_GRACE_SECONDS so in-flight runs get their grace
+    stop_grace_period: 40s  # > SHUTDOWN_GRACE_SECONDS so in-flight runs can finish and record
     restart: unless-stopped
 
 volumes:

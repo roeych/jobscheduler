@@ -30,6 +30,7 @@ testpaths = ["tests"]
 line-length = 100
 target-version = "py312"
 src = ["src", "tests"]
+extend-exclude = ["llm-log"]  # verbatim prompt log: never reformat
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]

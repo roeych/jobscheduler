@@ -6,8 +6,10 @@ code, whether it worked, and the tail of its output.
 
 **Guarantee: at-least-once.** Every occurrence the scheduler claims is executed to completion at least
 once (up to 3 attempts if the service keeps dying). A run row is committed *before* its process is
-spawned, so a crash can make a command run twice, but never without a record. Commands should be
-idempotent. The full argument, its exceptions and the decisions behind it are in
+spawned, so a crash can make a command run twice, but never without a record. Each job also leaves
+a small status file (start and exit lines) and holds a lock on it while alive, so after a restart a
+job that finished is recorded rather than re-run, and a job still running (on a plain host) is adopted
+rather than started again. Commands should still be idempotent; `JOB_RUN_KEY` helps. The full argument, its exceptions and the decisions behind it are in
 [`DESIGN.md`](DESIGN.md); the field-by-field spec is [`docs/SPEC.md`](docs/SPEC.md).
 
 ## Run it
@@ -18,9 +20,10 @@ docker compose up --build
 
 The API is on `http://127.0.0.1:8000` (bound to localhost only: it is unauthenticated and runs
 arbitrary commands). Data lives in the `scheduler-data` volume: the SQLite database, a lock file, and
-`run-output/` for output of runs in progress. Only one instance may use a database; a second one refuses
-to start. Jobs run via `/bin/sh -c` inside the container, so any binary a job needs must be installed in
-the `Dockerfile`.
+`run-output/` for output and status files of runs in progress. Only one instance may use a database; a
+second one refuses to start. Jobs run via `/bin/sh -c` inside the container, so any binary a job needs
+must be installed in the `Dockerfile`. Compose sets `init: true`: a small init is PID 1, reaping
+processes jobs leave behind, and if the service dies the container stops and its jobs with it.
 
 Without Docker:
 
@@ -35,31 +38,45 @@ DATABASE_URL=sqlite+aiosqlite:///./scheduler.db .venv/bin/python -m jobscheduler
 | `MAX_CONCURRENT_RUNS` | 16 | global cap on running processes |
 | `DEFAULT_TIMEOUT_SECONDS` | 3600 | when a schedule sets none; a timeout kills the process group |
 | `OUTPUT_LIMIT_BYTES` | 8192 | output tail kept per stream (stdout, stderr) |
-| `OUTPUT_DIR` | `run-output/` next to the DB | per-run output files while a job runs |
-| `SHUTDOWN_GRACE_SECONDS` | 30 | on SIGTERM, how long in-flight runs get before being killed |
+| `OUTPUT_DIR` | `run-output/` next to the DB | per-run output and status files while a job runs |
+| `SHUTDOWN_GRACE_SECONDS` | 30 | on SIGTERM, how long in-flight runs get to finish and record; after that they are left running for the next start |
 | `START_DELAY_WARN_SECONDS` | 5 | a start later than this after its due time is logged at WARNING |
 | `HOST` / `PORT` / `LOG_LEVEL` | `127.0.0.1` / 8000 / INFO | (`HOST=0.0.0.0` in the image) |
 
 There are no database migrations: after pulling a schema change, delete the local database.
 
+### What a job sees
+
+| | |
+|---|---|
+| `JOB_RUN_KEY` | `<schedule_id>:<due_at, UTC, YYYY-mm-ddTHH:MM:SSZ>`: one per occurrence, the same for every attempt. Use it to make a re-run after a crash a no-op. |
+| `JOB_ATTEMPT` | 1, 2 or 3 |
+| status file | `<OUTPUT_DIR>/<schedule_id>-<YYYYmmddTHHMMSSZ>-<attempt>.status`, written by the job's own shell: `start <local time> <pgid>` before the command, `exit <code>` after. The job holds an `flock` on it while any of its processes is alive. Jobs should leave it alone. |
+
+After a restart, each run left `running` is decided by its status file: exit line → result recorded;
+lock still held → adopted (watched until done, timeout still enforced); otherwise → `interrupted` and
+re-run. On a plain Linux host, jobs outlive the service and are adopted; in the container they die
+with it and are re-run.
+
 ## Run the tests
 
 ```sh
-.venv/bin/pytest                                   # 45 tests, about 25 s
-.venv/bin/pytest tests/test_crash_recovery.py      # just the kill test, about 7 s
+.venv/bin/pytest                                   # 66 tests, about 50 s
+.venv/bin/pytest tests/test_crash_recovery.py      # just the kill and SIGTERM tests, about 25 s
 .venv/bin/ruff check . && .venv/bin/ruff format --check .
 ```
 
 | File | What it covers |
 |---|---|
-| `test_crash_recovery.py` | **The guarantee.** Starts the real service, `SIGKILL`s it while a job is executing, restarts it on the same database, and compares the job's own side effects (a marker file) with the run history: attempt 1 `interrupted`, attempt 2 for the same `due_at` `succeeded` with its output, exactly two executions, both recorded, nothing else ran. Also: schedules survive a kill unchanged. |
-| `test_scheduler.py` | Claims with a fake clock: one run per occurrence even with concurrent ticks; missed occurrences coalesced (and the 100-row cap, exact for intervals, lower bound for cron); overlap skipped while a long run is going; startup recovery and the 3-attempt limit; a stuck run closed at the next occurrence; a schedule whose due time can't be computed auto-paused without blocking others; a claim failing at commit isolated to its schedule; start-delay metering, including time waiting for a slot; live output tail; `/metrics`; the real loop with a real clock; a second instance refused. |
-| `test_executor.py` | Exit codes, output tail only (and not splitting UTF-8), output written to files, a background child not blocking completion, timeout killing the whole process group, bad `cwd`, cancellation killing the process. |
+| `test_crash_recovery.py` | **The guarantee.** Starts the real service, `SIGKILL`s it while a job is executing, restarts it on the same database, and compares the job's own side effects (a marker file) with the run history. Container variant (the job dies too): attempt 1 `interrupted`, attempt 2 for the same `due_at` `succeeded` with its output, exactly two executions with the same `JOB_RUN_KEY`, both recorded. Host variant (the job survives): adopted and recorded as attempt 1, executed once. SIGTERM: a job within the grace is recorded by the stopping instance; one past it is left running, outlives the interpreter, and is adopted by the next start. Also: schedules survive a kill unchanged. |
+| `test_adoption.py` | Restart recovery from the status file and lock: a running job adopted (schedule busy meanwhile) and its result recorded; a job that finished while the service was down recorded, not re-run; a dead job re-run; an adopted job that dies re-run; an adopted job's timeout (killed on Linux only after proving the process group is the job's); delete of an adopted run. |
+| `test_scheduler.py` | Claims with a fake clock: one run per occurrence even with concurrent ticks; a schedule paused, deleted or claimed by another writer between read and write is refused by the database (conditional claim); missed occurrences coalesced (and the 100-row cap, exact for intervals, lower bound for cron); overlap skipped while a long run is going; startup recovery and the 3-attempt limit; a stuck run closed at the next occurrence (with its result from the status file, or `interrupted`); a schedule whose due time can't be computed auto-paused without blocking others; a claim failing at commit isolated to its schedule; start-delay metering, including time waiting for a slot; live output tail; `/metrics`; the real loop with a real clock; a second instance refused. |
+| `test_executor.py` | Exit codes, output tail only (and not splitting UTF-8), output written to files, a background child not blocking completion, timeout killing the whole process group, bad `cwd`, cancellation killing the process (or leaving it running, for shutdown); status-file lines (also when the command calls `exit`), the job holding its lock while alive, including through a background child. |
 | `test_api.py` | CRUD, validation (including a cron that never fires), pause/resume without back-fill, pagination stable while new runs arrive, export/import round trip, conflict modes and atomicity. |
 | `test_triggers.py` | Fixed-rate intervals, cron in a timezone, validators. |
 
-Known test gaps are listed in [`docs/TODO.md`](docs/TODO.md) (for example the DST fall-back hour and
-SIGTERM shutdown end to end, which have no automated test).
+Known test gaps are listed in [`docs/TODO.md`](docs/TODO.md) (for example the DST fall-back hour, and
+the Docker variant of SIGTERM shutdown, which is checked by hand only).
 
 ## API
 
@@ -82,7 +99,7 @@ curl 'localhost:8000/api/v1/schedules/<id>/runs?limit=20'
 | `GET /schedules/{id}` | read. Includes `state`, `next_due_at`, and `paused_reason` when the scheduler paused it itself |
 | `POST /schedules/{id}/pause` | idempotent; a run already in flight keeps going |
 | `POST /schedules/{id}/resume` | idempotent; never back-fills paused time; 422 if the schedule still can't compute a due time |
-| `DELETE /schedules/{id}` | 204; deletes its history and kills an in-flight run |
+| `DELETE /schedules/{id}` | 204; deletes its history and kills an in-flight run (an adopted one only if provably the job's) |
 | `GET /schedules/{id}/runs?limit=&cursor=&status=` | history, newest first, cursor-paginated (stable while new runs arrive) |
 | `GET /schedules/{id}/runs/{run_id}` | one run; for a `running` run, `stdout`/`stderr` are the live tail |
 | `GET /schedules/export` | `{"version": 1, "schedules": [...]}`, by name, no ids or history |
@@ -100,7 +117,7 @@ A run has `id`, `schedule_id`, `due_at`, `attempt`, `status`, `success`, `claime
 | `succeeded` | exit code 0 |
 | `failed` | non-zero exit, killed by a signal, or could not be spawned (`exit_code` null, see `reason`) |
 | `timed_out` | killed after `timeout_seconds`; counts as a failure |
-| `interrupted` | the service stopped during the run, or its result could not be saved; `reason` says which |
+| `interrupted` | the service stopped during the run and the job died without an exit line, or its result could not be saved; `reason` says which |
 | `skipped` | due while the previous run was still going; `reason` names that run |
 | `missed` | overdue after downtime and coalesced into one late run |
 
@@ -135,9 +152,11 @@ In the order I would do them:
    mode would cover the windows it doesn't (between commit and spawn, and between exit and record).
 3. **Cap output on disk.** Output files grow without limit while a job runs. Use `RLIMIT_FSIZE` on
    the child, or a watchdog that truncates the file to its tail.
-4. **The remaining test gaps** in `docs/TODO.md`: the DST fall-back hour, SIGTERM shutdown end to end,
-   and a dedicated test for a crash between claim commit and spawn.
-5. **`PATCH /schedules/{id}`.** Today a schedule is changed by import with `on_conflict=replace`.
-6. **Migrations (Alembic)** and **history retention**, before this holds real data.
-7. **Repair stuck runs sooner.** A stuck run on a paused or rarely-due schedule waits for its next
+4. **The remaining test gaps** in `docs/TODO.md`: the DST fall-back hour, `docker compose stop` end to
+   end, and a dedicated test for a crash between claim commit and spawn.
+5. **A systemd unit** for running on a host without containers, if jobs should die with the service
+   there too (systemd kills the whole control group). Without it, jobs are adopted after a restart.
+6. **`PATCH /schedules/{id}`.** Today a schedule is changed by import with `on_conflict=replace`.
+7. **Migrations (Alembic)** and **history retention**, before this holds real data.
+8. **Repair stuck runs sooner.** A stuck run on a paused or rarely-due schedule waits for its next
    due time or a restart; a periodic sweep would close it sooner.
