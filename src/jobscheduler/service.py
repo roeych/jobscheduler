@@ -7,14 +7,11 @@ from collections.abc import Sequence
 from datetime import datetime
 from typing import Literal
 
-from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-
 from .clock import Clock
 from .errors import ConflictError, NotFoundError, ValidationFailed
 from .models import Run, Schedule
 from .output import OutputStore
+from .repository import ConstraintViolation, Repository, Store
 from .schemas import ExportDoc, ExportOut, ImportResult, ScheduleFields, ScheduleIn
 from .triggers import next_due
 
@@ -41,11 +38,11 @@ def _clamp(limit: int) -> int:
 class ScheduleService:
     def __init__(
         self,
-        sessions: async_sessionmaker[AsyncSession],
+        store: Store,
         clock: Clock,
         output: OutputStore | None = None,
     ) -> None:
-        self._sessions = sessions
+        self._store = store
         self._clock = clock
         self._output = output
         # Serialises schedule mutations with the scheduler's claim step (step 5).
@@ -82,8 +79,9 @@ class ScheduleService:
             after=after,
         )
 
-    async def _get(self, session: AsyncSession, schedule_id: str) -> Schedule:
-        row = await session.get(Schedule, schedule_id)
+    @staticmethod
+    async def _get(repo: Repository, schedule_id: str) -> Schedule:
+        row = await repo.schedules.get(schedule_id)
         if row is None:
             raise NotFoundError(f"schedule {schedule_id} not found")
         return row
@@ -91,47 +89,45 @@ class ScheduleService:
     # -- CRUD ------------------------------------------------------------------------------
 
     async def create(self, data: ScheduleIn) -> Schedule:
-        async with self.state_lock, self._sessions() as session:
+        async with self.state_lock, self._store() as repo:
             now = self._clock.now()
             row = Schedule(id=str(uuid.uuid4()), created_at=now)
             self._apply(row, data)
-            session.add(row)
+            repo.schedules.add(row)
             try:
-                await session.commit()
-            except IntegrityError as exc:
+                await repo.commit()
+            except ConstraintViolation as exc:
                 raise ConflictError(f"schedule named {data.name!r} already exists") from exc
         self.wake.set()
         return row
 
     async def get(self, schedule_id: str) -> Schedule:
-        async with self._sessions() as session:
-            return await self._get(session, schedule_id)
+        async with self._store() as repo:
+            return await self._get(repo, schedule_id)
 
     async def list(self, limit: int, cursor: str | None) -> tuple[Sequence[Schedule], str | None]:
         limit = _clamp(limit)
-        stmt = select(Schedule).order_by(Schedule.name).limit(limit + 1)
-        if cursor:
-            stmt = stmt.where(Schedule.name > _decode(cursor))
-        async with self._sessions() as session:
-            rows = list((await session.scalars(stmt)).all())
+        after = _decode(cursor) if cursor else None
+        async with self._store() as repo:
+            rows = await repo.schedules.page_by_name(after, limit + 1)
         next_cursor = _encode(rows[limit - 1].name) if len(rows) > limit else None
         return rows[:limit], next_cursor
 
     async def pause(self, schedule_id: str) -> Schedule:
-        async with self.state_lock, self._sessions() as session:
-            row = await self._get(session, schedule_id)
+        async with self.state_lock, self._store() as repo:
+            row = await self._get(repo, schedule_id)
             if row.state != "paused":
                 row.state = "paused"
                 row.paused_reason = None
                 row.next_due_at = None
                 row.updated_at = self._clock.now()
-                await session.commit()
+                await repo.commit()
         self.wake.set()
         return row
 
     async def resume(self, schedule_id: str) -> Schedule:
-        async with self.state_lock, self._sessions() as session:
-            row = await self._get(session, schedule_id)
+        async with self.state_lock, self._store() as repo:
+            row = await self._get(repo, schedule_id)
             if row.state != "active":
                 now = self._clock.now()
                 row.anchor_at = now  # paused time is never back-filled
@@ -145,15 +141,15 @@ class ScheduleService:
                 row.state = "active"
                 row.paused_reason = None
                 row.updated_at = now
-                await session.commit()
+                await repo.commit()
         self.wake.set()
         return row
 
     async def delete(self, schedule_id: str) -> None:
-        async with self.state_lock, self._sessions() as session:
-            row = await self._get(session, schedule_id)
-            await session.delete(row)
-            await session.commit()
+        async with self.state_lock, self._store() as repo:
+            row = await self._get(repo, schedule_id)
+            await repo.schedules.delete(row)
+            await repo.commit()
         self.wake.set()
 
     # -- runs ------------------------------------------------------------------------------
@@ -162,28 +158,25 @@ class ScheduleService:
         self, schedule_id: str, limit: int, cursor: str | None, status: str | None
     ) -> tuple[Sequence[Run], str | None]:
         limit = _clamp(limit)
-        stmt = (
-            select(Run)
-            .where(Run.schedule_id == schedule_id)
-            .order_by(Run.id.desc())
-            .limit(limit + 1)
-        )
-        if status:
-            stmt = stmt.where(Run.status == status)
+        before: int | None = None
         if cursor:
             try:
-                stmt = stmt.where(Run.id < int(_decode(cursor)))
+                before = int(_decode(cursor))
+                if not 0 < before < 2**63:  # SQLite INTEGER is 64-bit; larger fails at query time
+                    raise ValueError(before)
             except ValueError as exc:
                 raise ValidationFailed("invalid cursor") from exc
-        async with self._sessions() as session:
-            await self._get(session, schedule_id)
-            rows = list((await session.scalars(stmt)).all())
+        async with self._store() as repo:
+            await self._get(repo, schedule_id)
+            rows = await repo.runs.page_for_schedule(
+                schedule_id, before_id=before, status=status, limit=limit + 1
+            )
         next_cursor = _encode(rows[limit - 1].id) if len(rows) > limit else None
         return rows[:limit], next_cursor
 
     async def get_run(self, schedule_id: str, run_id: int) -> Run:
-        async with self._sessions() as session:
-            run = await session.get(Run, run_id)
+        async with self._store() as repo:
+            run = await repo.runs.get(run_id)
         if run is None or run.schedule_id != schedule_id:
             raise NotFoundError(f"run {run_id} not found for schedule {schedule_id}")
         if run.status == "running" and self._output is not None and self._output.exists(run.id):
@@ -196,8 +189,8 @@ class ScheduleService:
     # -- export / import -------------------------------------------------------------------
 
     async def export(self) -> ExportOut:
-        async with self._sessions() as session:
-            rows = (await session.scalars(select(Schedule).order_by(Schedule.name))).all()
+        async with self._store() as repo:
+            rows = await repo.schedules.all_by_name()
         return ExportOut(
             version=1,
             schedules=[
@@ -219,14 +212,8 @@ class ScheduleService:
     async def import_(self, doc: ExportDoc, on_conflict: OnConflict) -> ImportResult:
         """All-or-nothing: one transaction; `fail` aborts before writing anything."""
         created = skipped = replaced = 0
-        async with self.state_lock, self._sessions() as session:
-            names = [s.name for s in doc.schedules]
-            existing = {
-                r.name: r
-                for r in (
-                    await session.scalars(select(Schedule).where(Schedule.name.in_(names)))
-                ).all()
-            }
+        async with self.state_lock, self._store() as repo:
+            existing = await repo.schedules.by_names([s.name for s in doc.schedules])
             if existing and on_conflict == "fail":
                 raise ConflictError(f"schedules already exist: {sorted(existing)}")
             for item in doc.schedules:
@@ -234,13 +221,13 @@ class ScheduleService:
                 if row is None:
                     row = Schedule(id=str(uuid.uuid4()), created_at=self._clock.now())
                     self._apply(row, item)
-                    session.add(row)
+                    repo.schedules.add(row)
                     created += 1
                 elif on_conflict == "skip":
                     skipped += 1
                 else:
                     self._apply(row, item)
                     replaced += 1
-            await session.commit()
+            await repo.commit()
         self.wake.set()
         return ImportResult(created=created, skipped=skipped, replaced=replaced)

@@ -1,4 +1,7 @@
+import base64
 from datetime import UTC, datetime
+
+import pytest
 
 from jobscheduler.models import Run
 
@@ -150,3 +153,19 @@ async def test_healthz(app):
 
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c:
         assert (await c.get("/healthz")).json() == {"status": "ok"}
+
+
+@pytest.mark.parametrize("value", ["abc", "1 OR 1=1", "0", "-1", str(2**63), "9" * 30, "9" * 5000])
+async def test_runs_invalid_cursor_is_422(client, value):
+    s = await make(client)
+    cursor = base64.urlsafe_b64encode(value.encode()).decode()
+    r = await client.get(f"/schedules/{s['id']}/runs", params={"cursor": cursor})
+    assert r.status_code == 422, r.text
+    assert r.json()["error"]["message"] == "invalid cursor"
+
+
+async def test_runs_cursor_at_upper_bound_is_accepted(client):
+    s = await make(client)
+    cursor = base64.urlsafe_b64encode(str(2**63 - 1).encode()).decode()
+    r = await client.get(f"/schedules/{s['id']}/runs", params={"cursor": cursor})
+    assert r.status_code == 200 and r.json()["items"] == []
