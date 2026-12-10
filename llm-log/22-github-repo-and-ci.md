@@ -1,4 +1,4 @@
-# 21. Create the GitHub repo, push, add CI
+# 22. Create the GitHub repo, push, add CI
 
 - **Commit:** `c55e206` (CI), `ed09f53` (action versions)
 - **Outcome:** Private repo `roeych/jobscheduler`, branch renamed to `main`. CI runs ruff and all tests on Python 3.12 and 3.13; green. **Partial failure:** the first plain `git push` failed (no git credential helper); pushed through `gh` as a one-off helper instead. First CI run warned about Node 20 actions; bumped to v7.
