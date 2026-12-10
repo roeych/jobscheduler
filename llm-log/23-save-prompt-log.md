@@ -1,6 +1,6 @@
-# 22. Save the prompts into llm-log/
+# 23. Save the prompts into llm-log/
 
-- **Commit:** the commit that adds `llm-log/`
+- **Commit:** `7157738`
 - **Outcome:** This folder.
 
 ## Prompt (verbatim)
